@@ -5,12 +5,12 @@
 # Holds the script to the parts of the stable interface in docs/logging.md a test can see: -h
 # and --version answer without root, the lock, the log or any other command, the
 # script sources no other file, and it holds one VERSION line in the form that
-# tools/release-meta reads.
+# the standard's release-meta reads.
 # -------------------------------------------------------
 
 load helpers
 
-# The VERSION line tools/release-meta accepts; group 1 captures the version.
+# The VERSION line the standard's release-meta accepts; group 1 captures the version.
 VERSION_LINE_RE='^VERSION="((0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8}))"$'
 
 # Stubs for every external command, id answering for a user other than root, and the
@@ -30,7 +30,7 @@ teardown() {
 }
 
 # Print the version from image-backup's VERSION line. Fails, naming the lines, unless
-# exactly one line starts with VERSION= and it has the form tools/release-meta reads.
+# exactly one line starts with VERSION= and it has the form the standard's release-meta reads.
 script_version() {
     local -a found
     mapfile -t found < <(grep '^VERSION=' "$REPO_DIR/image-backup")
@@ -138,7 +138,7 @@ EOF
     assert_text_equal "$output" ""
 }
 
-@test "image-backup holds exactly one line starting with VERSION=, in the X.Y.Z form tools/release-meta reads" {
+@test "image-backup holds exactly one line starting with VERSION=, in the X.Y.Z form release-meta reads" {
     run --separate-stderr script_version
     [ "$status" -eq 0 ]
     [ -n "$output" ]

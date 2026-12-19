@@ -129,13 +129,13 @@ Run these from the repository root, in Git Bash on Windows or on Linux, before e
 | Check | Passes when |
 |---|---|
 | `bats tests/` | every test passes and none is skipped |
-| `git tag --list 'v*' \| tools/release-meta check` | it exits 0 |
+| `git tag --list 'v*' \| .github/standard/bin/release-meta check` | it exits 0 |
 | `sh .github/standard/bin/standard-check --local` | it reports nothing |
 | `sh .githooks/privacy-scan --tracked` | it reports nothing |
 | `.github/standard/bin/doc-check` | it reports nothing |
 
 - **ShellCheck** must be on PATH, or `tests/lint.bats` skips its checks. Findings may not grow
-  beyond `tests/shellcheck-baseline.txt`, and the scripts under `tools/` and `ci/` may have none.
+  beyond `tests/shellcheck-baseline.txt`, and the scripts under `ci/` may have none.
 - **Golden files.** Regenerate one only with `UPDATE_GOLDEN=1`, and review its diff.
 - [docs/testing.md](docs/testing.md) describes the suites.
 
@@ -146,8 +146,7 @@ says what it checks.
 - Its system stage `ci/system` runs `tests/container` on Debian bookworm's real disk tools, on
   amd64 and on arm64, the Pi's architecture. It needs root and Docker, so it runs only in CI.
 - Both fail on any skipped test.
-- The release workflow runs only the test stage. The system stage runs on every pull request and
-  every push to `main` through `ci.yml`.
+- The release workflow runs all of `ci.yml` on the release commit before it builds the release.
 
 ## Test data
 
@@ -162,130 +161,96 @@ The tests use synthetic values only, never a real machine's:
 Values that look private are built from fragments at run time. The privacy rule packs `base` and
 `disk` run on every commit and push (`.github/standard.conf`).
 
+<!-- standard:begin releasing -->
 ## Releasing
 
-A release is a GitHub release, published by the maintainer, of the annotated tag `vX.Y.Z` on the
-merge commit of a release pull request. The tag has the message `image-backup vX.Y.Z` and is
-signed with the maintainer's release-signing SSH key.
+GitHub Actions builds each release, and only the maintainer publishes it, in the browser, then
+seals it. `SECURITY.md`, Sealed releases, says what the seal is for.
 
-Pushing the tag runs `.github/workflows/release.yml`. It checks the tag, runs the tests at it and
-creates a draft release whose notes are the version's changelog section. The maintainer publishes
-the draft.
+```mermaid
+flowchart TD
+  A["Pull request chore/release-X.Y.Z<br>with release-prepare's changes"] --> B["Maintainer reviews<br>and squash-merges it"]
+  B --> C["release workflow: checks, build,<br>draft release vX.Y.Z"]
+  C --> D{"Is the draft right?"}
+  D -->|no| E["Fix pull request<br>fix/release-X.Y.Z-slug, rerun"]
+  E --> C
+  D -->|yes| F["Maintainer publishes it;<br>GitHub creates the tag"]
+  F --> G["verify job checks<br>the published release"]
+  G --> H["Maintainer seals it:<br>tag seal/vX.Y.Z"]
+```
 
-### One-time setup
+1. On a branch `chore/release-X.Y.Z` from an up-to-date `main`, run
+   `.github/standard/bin/release-prepare X.Y.Z`. It writes `VERSION`, the `VERSION_COPY` files
+   and the `CHANGELOG.md` section with its links. It prints the pull request's body, which names
+   the dependency updates since the last release. Commit, push and open the pull request with
+   that body. CI checks the version, the date and the links.
 
-1. **The key.** The maintainer signs the releases of all their repositories with one SSH key: an
-   ed25519 key protected by a passphrase and used only for signing.
-   - It is the only SSH signing key of the GitHub account that owns this repository (Settings,
-     SSH and GPG keys, key type Signing Key). So GitHub verifies the tags.
-   - Hosts take the key from there without a choice to make. They confirm its fingerprint with
-     the maintainer outside GitHub ([docs/install.md](docs/install.md)).
-2. **The clone you release from.** Have git sign with the key through an ssh-agent. Have it check
-   signatures against an allowed signers file that lists only this key, for the principal
-   `maintainer` that the hosts' files use. With the key at `~/.ssh/release_signing`:
+   For a zip, tar or stack release, the dry run of the `release` workflow builds it twice and
+   compares the builds. It runs on every pull request that touches the release files:
+   `VERSION`, `.gitattributes`, the config, the `release` and `image` workflows,
+   `.github/standard/bin/release-*`, the `lib.bash` and `conf` they use, or `ci/release-*`.
+2. The maintainer reviews and squash-merges it. The push to `main` that changes `VERSION` runs
+   the `release` workflow on that commit:
+   - the checks of `ci`;
+   - the build;
+   - an attestation, in a public repository;
+   - a draft release `vX.Y.Z` of that commit.
+3. The maintainer checks the draft: notes, assets, target commit, image digest. For a zip, tar or
+   stack release, `gh release download` puts the draft's assets into a folder `DIR`. Then
+   `.github/standard/bin/release-build --compare DIR`, run at the target commit, compares them
+   with a local build, file by file. Then the maintainer clicks **Publish release**, and GitHub
+   creates the tag and the immutable release. The `verify` job then checks the published release,
+   and the maintainer looks for it to pass.
+4. Then the maintainer seals the release with the seal tool, from its install folder. The tool
+   comes from a published release of repo-standard, never from a clone:
+   - On Linux, in a terminal of the desktop session, run
+     `./release-seal check --repo OWNER/NAME --version X.Y.Z`. Read what it prints: each check
+     the tool ran, the release's commit and pull request, and the commits since the last seal.
+     Then run the same line with `seal` in place of `check`, and type the passphrase of the
+     offline signing key into the tool's passphrase prompt.
+   - On Windows, double-click this repository's seal shortcut and check the same in the dialog.
+     Click **Seal** and type the passphrase there.
 
-   ```text
-   printf 'maintainer namespaces="git" %s\n' \
-     "$(cut -d ' ' -f 1,2 ~/.ssh/release_signing.pub)" > ~/.ssh/release_allowed_signers
-   git config --local gpg.format ssh
-   git config --local user.signingkey "$HOME/.ssh/release_signing.pub"
-   git config --local gpg.ssh.allowedSignersFile "$HOME/.ssh/release_allowed_signers"
-   git config --local gpg.ssh.program ssh-keygen
-   ```
+   The tool pushes the annotated, SSH-signed tag `seal/vX.Y.Z` on the release's commit, from a
+   mirror of its own; `pre-push` refuses `refs/tags/seal/*` from every clone.
+5. To fix a draft, merge a pull request from `fix/release-X.Y.Z-<slug>`; its `CHANGELOG.md` line
+   goes into `## [X.Y.Z]`. Then run the `release` workflow on `main` (Actions, release, Run
+   workflow). Merge nothing else until the draft is published: CI says so on every pull request
+   while a release waits.
+6. Never delete a published release, and never move or delete a seal: a host stops on a seal
+   that moved.
+   - A tag ruleset enforces it: target tags, `refs/tags/seal/*`, the rules deletion and update,
+     no bypass. It leaves creating a seal open. The maintainer sets it once, when the repository
+     starts to seal.
+   - To stop a release before its seal, leave it unsealed and tick **Set as a pre-release**, so
+     the maintainer's regular audit stops asking for its seal. Then ship X.Y.Z+1.
+   - To stop a sealed release, use the hold that the Release contract names, and ship X.Y.Z+1.
+   - For a container image, the pre-release tick also moves `latest` back.
 
-   - `tools/release-tag` reads `gpg.format`, `user.signingkey` and `gpg.ssh.allowedSignersFile`
-     from the clone's own configuration only, never from the global one. It accepts only a
-     signature that verifies for `maintainer`.
-   - `user.signingkey` names the public key, so git signs through the agent that each release
-     starts (step 3 of Each release).
-   - The last line makes git run the `ssh-keygen` on `PATH`, the one that comes with that agent,
-     even where the global configuration names another one.
-   - The tagger email, git's `user.email` in that clone, must be verified on the GitHub account
-     that holds the signing key, or be that account's GitHub-provided noreply address. Otherwise
-     GitHub does not verify the tag, and the release workflow stops.
-3. **Immutable releases.** Turn them on under Settings, General, Releases before the first
-   release.
+No one creates a release tag or a seal by hand, and no script or automation publishes a release,
+or edits or deletes a published one.
+<!-- standard:end releasing -->
 
-### Each release
+## Release contract
 
-1. **The release pull request**, on the branch `chore/release-X.Y.Z`:
-   - it sets `VERSION="X.Y.Z"` in `image-backup`;
-   - it moves every `[Unreleased]` entry under a new `## [X.Y.Z] - YYYY-MM-DD` section, and
-     updates the link references;
-   - for a major version, it lists the steps a host needs under `### Migration` in that section.
-
-   The section becomes the release notes. `tools/release-meta` refuses one that holds only
-   headings, and any text but link references after the first link reference.
-2. **Merge it.** Right before merging, bring its branch up to date with `main`, fetch the tags and
-   run this on it:
-
-   ```text
-   { git tag --list 'v*'; echo vX.Y.Z; } | tools/release-meta check --release vX.Y.Z
-   ```
-
-   The check fails while `[Unreleased]` holds an entry, such as one that `main` gained since the
-   branch started. Then merge it with Squash and merge, so that one commit on `main` sets
-   `VERSION` and holds the section and the links. `tools/release-tag` runs the same check at that
-   commit, which cannot change.
-3. **Sign and push the tag.** In a terminal in the clone set up above, load the key into an agent,
-   run `tools/release-tag vX.Y.Z`, then stop the agent:
-
-   ```text
-   eval "$(ssh-agent -s)"
-   ssh-add ~/.ssh/release_signing
-   tools/release-tag vX.Y.Z
-   ssh-agent -k
-   ```
-
-   `tools/release-tag` must run in a terminal, and its answers cannot be piped. It:
-   - fetches from origin, finds the commit that set `VERSION` and checks it;
-   - shows the commits the release adds, and asks before it signs the tag;
-   - verifies the signature, and asks before it pushes the tag.
-
-   It refuses while a local release tag of any version is missing on origin: push that tag, or
-   delete it with `git tag -d` if it is left over. When the push fails, it deletes the local tag,
-   so it can simply be run again.
-4. **The draft.** The release workflow verifies the tag, runs the tests at it and creates the draft
-   release. Review the draft under Releases, then publish it.
-5. **The audit.** Publishing starts the workflow's audit, which must pass. If it fails on an API
-   error (`cannot read ...`), a `gpgverify_` reason or a release that is not immutable yet,
-   re-run the audit job. If it fails again, mark the release as a pre-release and supersede it
-   with a patch release.
-
-### Rules
-
-- **Never type a new tag name into GitHub's release form.** Publishing that release creates an
-  unsigned lightweight tag, which immutability then locks, and the tag name can never be used
-  again.
-- **Never delete a published release, and never move or delete its tag.** A bad release is marked
-  as a pre-release and superseded by a patch release.
-- **A cause outside the release commit.** A release that is not published yet is signed again
-  when it fails for a cause outside its commit:
-  - a signing key or tagger email that GitHub does not verify;
-  - a tag that `tools/release-tag` did not make.
-
-  Fix the cause, delete the draft release if there is one, and delete the tag with
-  `git push origin :refs/tags/vX.Y.Z` and `git tag -d vX.Y.Z`. Then run `tools/release-tag`
-  again. On a host that fetched the old tag, the next fetch fails with `would clobber existing tag`
-  until the host's copy is deleted ([docs/install.md, Update](docs/install.md#update)).
-- **A run that failed only** on an API error, a `gpgverify_` reason or a runner fault needs just a
-  re-run of its failed jobs.
-- **A failure in the release commit itself,** such as a failing test or a changelog that
-  `tools/release-meta` refuses, cannot be fixed by signing again. `tools/release-tag` always picks
-  the commit that set `VERSION`. So:
-  1. delete the draft release and the tag as above, if they exist;
-  2. merge the fix;
-  3. release the next patch version, in a release pull request that renames the untagged section
-     to that version and fixes the changelog.
-
-### One-time rehearsal
-
-Once this workflow is on `main`, run it once by hand: Actions, release, Run workflow. Its
-rehearsal job:
-
-1. checks that `gh release create --verify-tag` refuses a tag that does not exist;
-2. creates a draft release named `rehearsal-RUN_ID` for `main` without a tag;
-3. checks that the release list the draft job reads shows it;
-4. reads it back and deletes it.
-
-Check afterwards that the repository holds no release and no tag of that name.
+- **What a release is.** The GitHub release `vX.Y.Z` of the commit on `main` that set `VERSION`.
+  Its assets are the standard's archive `image-backup-X.Y.Z.tar.gz` and `SHA256SUMS`.
+  - The archive holds the script, `VERSION`, `LICENSE`, README, CHANGELOG, SECURITY and `docs/`,
+    under the folder `image-backup-X.Y.Z/`, plus the standard's release manifest. The files that
+    `.gitattributes` marks `export-ignore` stay out: the tests, `ci/`, `.github/`, `.githooks/`,
+    `CONTRIBUTING.md`, `docs/writing.md` and the dotfiles.
+  - The archive is attested in this public repository.
+- **Where it is installed.** A host installs a release as a git checkout of its tag in
+  `/opt/image-backup`, never `main`, and cron runs the script through the link
+  `/usr/local/sbin/image-backup` ([docs/install.md](docs/install.md)). The archive is for reading
+  and for other installs; a host does not need it.
+- **What a host checks.** From 3.2.1 on, the seal `seal/vX.Y.Z`, as `SECURITY.md`, Sealed
+  releases, lists. It checks out `vX.Y.Z` only after the seal passes, while no backup holds
+  `/run/image-backup.lock`, and then runs `bash -n`, `-h` and `--version`. Releases up to 3.2.0
+  have no seal: their annotated tag `vX.Y.Z` is signed with the same key instead, and a host checks
+  that tag with `git verify-tag`.
+- **The hold.** A release that a host must not install stays unsealed.
+  - A sealed one is held on the host: a host that installs by hand leaves it out.
+  - A host whose updater installs image-backup lists it in that updater's skip list, or holds the
+    updater until a later sealed release replaces it.
+  - Then X.Y.Z+1 ships.

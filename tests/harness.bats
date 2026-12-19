@@ -3,8 +3,7 @@
 # image-backup test harness self-tests
 #
 # Checks helpers.bash on its own, so a characterization failure points at the
-# script rather than at a stub, the seams, the driver or the golden-trace code, and
-# checks that the test files that run git stay off a repository GIT_DIR names.
+# script rather than at a stub, the seams, the driver or the golden-trace code.
 # -------------------------------------------------------
 
 load helpers
@@ -17,15 +16,6 @@ setup_file() {
 # Fresh stub directory, stub state and logs for each test.
 setup() {
     stub_init
-}
-
-# Print what a run of git could change in the repository at $1 and its worktree $2: the
-# refs, the local config, the worktrees with their HEADs, and the worktree's status.
-repo_state() {
-    git -C "$1" for-each-ref
-    git -C "$1" config --local --list
-    git -C "$1" worktree list --porcelain
-    git -C "$2" status --porcelain
 }
 
 @test "mkstub writes a stub that logs its quoted argv, prints its fixture and exits with its status" {
@@ -795,24 +785,4 @@ tool -- ${BATS_TEST_TMPDIR%/*}x"
     UPDATE_GOLDEN=1 run assert_golden sample
     [ "$status" -eq 1 ]
     [ ! -e "$GOLDEN_DIR/sample.trace" ]
-}
-
-# git exports an absolute GIT_DIR to hooks and to commands run in a linked worktree. Each test
-# file that runs git clears it in setup_file, so that a run from there writes nothing to it.
-@test "release-gate.bats and release-tag.bats leave the repository that a GIT_DIR names untouched" {
-    local canary="$BATS_TEST_TMPDIR/canary" worktree="$BATS_TEST_TMPDIR/wt" before
-    export GIT_CONFIG_GLOBAL="$BATS_TEST_TMPDIR/gitconfig" GIT_CONFIG_NOSYSTEM=1
-    printf '[user]\n\tname = Maintainer\n\temail = maintainer@example.com\n' > "$GIT_CONFIG_GLOBAL"
-    git init -q -b main "$canary"
-    git -C "$canary" commit -q --allow-empty -m "chore: start"
-    git -C "$canary" worktree add -q -b wt "$worktree"
-    before="$(repo_state "$canary" "$worktree")"
-    GIT_DIR="$canary/.git/worktrees/wt" run --separate-stderr bats --tap \
-        -f 'tag passes when GITHUB_SHA is the commit of the tag|Answering y twice' \
-        "$TESTS_DIR/release-gate.bats" "$TESTS_DIR/release-tag.bats"
-    if [[ "$status" -ne 0 || "$output" != "1..2"$'\n'* ]]; then
-        printf 'exit status %s, output:\n%s\nstderr:\n%s\n' "$status" "$output" "$stderr" >&2
-        return 1
-    fi
-    assert_text_equal "$(repo_state "$canary" "$worktree")" "$before"
 }

@@ -3,7 +3,7 @@
 <!-- doc-check: runbook -->
 
 How a host installs a release of image-backup, updates it and rolls it back, by hand, as root
-through `sudo`. Install the newest published release. The examples install `v3.2.0` and update to
+through `sudo`. Install the newest published release. The examples install `v3.2.1` and update to
 `v3.3.0`: put the version you install in their place, with its leading `v` where the example has
 one.
 
@@ -17,15 +17,15 @@ one.
 ## What a release is
 
 Hosts run published releases, never `main`, so that root runs only code that was reviewed and
-signed. A release is:
+sealed. A release is:
 
-- a GitHub release of this repository that the maintainer published and did not mark as a
-  pre-release;
-- with a tag `vX.Y.Z`: an annotated tag on `main` with the message `image-backup vX.Y.Z`, signed
-  with the maintainer's release-signing SSH key.
-
-A tag without such a release is not a release, even when it verifies. The maintainer may delete
-or re-sign a tag before publishing its release, and marks a bad release as a pre-release.
+- a GitHub release `vX.Y.Z` of this repository that the maintainer published and did not mark as
+  a pre-release. GitHub creates its tag when the release is published;
+- from 3.2.1 on, sealed: the annotated tag `seal/vX.Y.Z` on the same commit, with the message
+  `image-backup vX.Y.Z`, signed with the maintainer's release-signing SSH key. A release without
+  a seal is not installed.
+- up to 3.2.0, before the seal: the tag `vX.Y.Z` itself is annotated, with the message
+  `image-backup vX.Y.Z`, and signed with the same key.
 
 A host keeps a release as a git checkout in `/opt/image-backup` and runs it through the symlink
 `/usr/local/sbin/image-backup`. image-backup ships no updater.
@@ -34,7 +34,7 @@ A host keeps a release as a git checkout in `/opt/image-backup` and runs it thro
 
 1. Install git and ssh-keygen: `sudo apt install git openssh-client`. You need git 2.34 or later
    and ssh-keygen from OpenSSH 8.2p1 or later (`git --version`, `ssh -V`), because the host checks
-   each tag's SSH signature with `git verify-tag`.
+   the seal's SSH signature with `git verify-tag`.
 
 2. Put the maintainer's release-signing public key into a root-owned allowed signers file.
 
@@ -62,12 +62,43 @@ A host keeps a release as a git checkout in `/opt/image-backup` and runs it thro
 
 4. Verify the release.
 
-   First check that the repository's Releases page on GitHub lists `v3.2.0` as published and not
+   First check that the repository's Releases page on GitHub lists `v3.2.1` as published and not
    marked as a pre-release. Never install a draft, a pre-release or a tag the page does not list.
    A tag in your clone does not prove that a release exists: when a tag is deleted on GitHub, your
    clone keeps it, and `git fetch --tags` does not tell you.
 
-   Then verify the release tag:
+   Then verify its seal:
+
+   ```bash
+   cd /opt/image-backup &&
+   sudo git -c gpg.ssh.allowedSignersFile=/etc/image-backup/allowed_signers verify-tag seal/v3.2.1 &&
+   sudo git cat-file tag seal/v3.2.1 | sed -n 's/^tag //p' &&
+   sudo git tag --list --format='%(contents:subject)' seal/v3.2.1 &&
+   sudo git rev-parse 'seal/v3.2.1^{commit}' 'v3.2.1^{commit}' &&
+   sudo git merge-base --is-ancestor v3.2.1 refs/remotes/origin/main && echo 'v3.2.1 is on main' &&
+   sudo git show v3.2.1:VERSION
+   ```
+
+   Go on only if every check holds:
+
+   | Command | Must show |
+   |---|---|
+   | `verify-tag` | exit 0 and `Good "git" signature for maintainer with ED25519 key SHA256:...` |
+   | `git cat-file` | exactly `seal/v3.2.1`, the seal's own name |
+   | `git tag --list` | exactly `image-backup v3.2.1`, which the signature covers |
+   | `git rev-parse` | the same commit twice: the seal and the release name one commit |
+   | `git merge-base` | `v3.2.1 is on main` |
+   | `git show` | exactly `3.2.1` |
+
+   - The words `for maintainer` show that the key is the one in the allowed signers file.
+   - A signature by any other key prints `Good "git" signature with ...` without them, then
+     `No principal matched.`, and exits 1.
+   - A missing seal fails with `error: tag 'seal/v3.2.1' not found.`: the release is not sealed
+     yet, so do not install it.
+   - The `git merge-base` command names `refs/remotes/origin/main` in full, because git would read
+     a tag named `origin/main` before the branch.
+
+   **A release up to 3.2.0** has no seal. Verify its own tag instead, here for `v3.2.0`:
 
    ```bash
    cd /opt/image-backup &&
@@ -76,31 +107,18 @@ A host keeps a release as a git checkout in `/opt/image-backup` and runs it thro
    sudo git merge-base --is-ancestor v3.2.0 refs/remotes/origin/main && echo 'v3.2.0 is on main'
    ```
 
-   Go on only if all three checks hold:
-
-   | Command | Must show |
-   |---|---|
-   | `verify-tag` | exit 0 and `Good "git" signature for maintainer with ED25519 key SHA256:...` |
-   | `git tag --list` | exactly `image-backup v3.2.0`, which the signature covers |
-   | `git merge-base` | `v3.2.0 is on main` |
-
-   - The words `for maintainer` show that the key is the one in the allowed signers file.
-   - A signature by any other key prints `Good "git" signature with ...` without them, then
-     `No principal matched.`, and exits 1.
-   - A tag without a signature fails with `error: no signature found`.
-   - A lightweight tag fails with `cannot verify a non-tag object of type commit`.
-   - The last command names `refs/remotes/origin/main` in full, because git would read a tag
-     named `origin/main` before the branch.
+   `verify-tag` must show `Good "git" signature for maintainer`, `git tag --list` exactly
+   `image-backup v3.2.0`, and `git merge-base` `v3.2.0 is on main`.
 
 5. Check the tag out, link the script and run it once:
 
    ```bash
-   sudo git -C /opt/image-backup checkout --detach v3.2.0 &&
+   sudo git -C /opt/image-backup checkout --detach v3.2.1 &&
    sudo ln -s /opt/image-backup/image-backup /usr/local/sbin/image-backup &&
    /usr/local/sbin/image-backup --version
    ```
 
-   The last command prints `image-backup 3.2.0`.
+   The last command prints `image-backup 3.2.1`.
 
 Then set up the nightly run: [the README, Use it](../README.md#use-it).
 
@@ -116,10 +134,8 @@ Then set up the nightly run: [the README, Use it](../README.md#use-it).
    ```
 
    A fetch that fails with `would clobber existing tag` means that a tag moved on GitHub, which a
-   published release's tag never does. Stop, do not install your copy of that tag, and ask the
-   maintainer. Only if the maintainer confirms that the tag was signed again before its release
-   was published, delete your copy with `sudo git -C /opt/image-backup tag -d vX.Y.Z` and fetch
-   again.
+   published release's tag and a seal never do. Stop, do not install your copy of that tag, and ask
+   the maintainer.
 
 3. Verify the new release as in [step 4 of the install](#install-from-a-release), with `v3.3.0`.
 

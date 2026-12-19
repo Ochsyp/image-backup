@@ -2,8 +2,8 @@
 
 All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version is a signed tag
-`vX.Y.Z` with a published GitHub release; `CONTRIBUTING.md` describes how one is made.
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version is a published GitHub
+release `vX.Y.Z`, sealed from 3.2.1 on; `CONTRIBUTING.md` describes how one is made.
 
 Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history.md) lists them.
 
@@ -14,6 +14,17 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 - CI's system stage also runs on GitHub's arm64 runner, the Pi's architecture: all four container
   suites on Debian bookworm arm64, on every pull request. `ci/system` builds the image for the
   runner's own architecture and stops if it would run through emulation.
+
+### Changed
+
+- Releases follow the standard's flow: GitHub Actions builds and drafts them, and the maintainer
+  publishes and seals each with `seal/vX.Y.Z`, which hosts verify from 3.2.1 on
+  ([docs/install.md](docs/install.md), `CONTRIBUTING.md`, Release contract).
+
+### Removed
+
+- `tools/release-tag`, `tools/release-gate` and `tools/release-meta`, with their tests. The
+  standard's release workflow and tools do their work.
 
 ## [3.2.0] - 2026-12-17
 

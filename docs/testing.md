@@ -28,11 +28,8 @@ bats tests/
 | `tests/grow.bats` | the functions that keep the image at its size, against stubs that keep the image's size, partition table and root filesystem in the test's state |
 | `tests/gates.bats` | the tool sets, hosts and targets the script must refuse; each refusal writes nothing |
 | `tests/verify.bats` | the verification's functions, against stubs that attach each partition at its offset and mount a seeded tree |
-| `tests/release-gate.bats` | `tools/release-gate`, against a stub `gh` that answers from fixtures in the shape of GitHub's API responses |
-| `tests/release-tag.bats` | `tools/release-tag`, in throwaway repositories with test SSH keys |
-| `tests/workflows.bats` | the release workflow, held to its rules |
-| `tests/release-meta.bats` | `tools/release-meta`, on the repository and on made-up changelogs |
-| `tests/lint.bats` | syntax and ShellCheck of the script, `tools/` and `ci/` |
+| `tests/workflows.bats` | the workflows, held to pinned actions, unpersisted credentials and the system stage's settings |
+| `tests/lint.bats` | syntax and ShellCheck of the script and `ci/` |
 | `tests/harness.bats` | the test helpers on their own |
 | `tests/ci-system.bats` | `ci/system`, with stub `git`, `docker` and `uname` |
 
@@ -63,13 +60,14 @@ command traces and log messages in `tests/golden/`. Review that diff before comm
 ### ShellCheck
 
 ShellCheck findings must not grow beyond `tests/shellcheck-baseline.txt`, and the scripts under
-`tools/` and `ci/` must have none. The checks are skipped when `shellcheck` is not on PATH.
+`ci/` must have none. The checks are skipped when `shellcheck` is not on PATH.
 
 ### Release metadata
 
-`git tag --list 'v*' | tools/release-meta check` checks that these agree:
+`git tag --list 'v*' | .github/standard/bin/release-meta check`, the standard's tool, checks that
+these agree:
 
-- the `VERSION` line in `image-backup`;
+- the `VERSION` file and the `VERSION=` line in `image-backup`;
 - the version sections and links in `CHANGELOG.md`;
 - the release tags.
 
@@ -79,7 +77,7 @@ It prints `version=`, `latest=` and `state=` lines, or exits 1 with one line per
 - The link references must form one block at the end of the changelog.
 - With `--release vX.Y.Z` it also requires that release: `VERSION` is X.Y.Z, the tag is among the
   tags read, `[Unreleased]` is empty and the version's section has notes.
-- `tools/release-meta notes X.Y.Z` prints the body of that version's section.
+- `release-meta notes X.Y.Z` prints the body of that version's section.
 
 ### How the script meets the stubs
 
@@ -163,9 +161,9 @@ Every night but the killed one must end with the success line and a clean `e2fsc
 - A check that compares real output with a file under `tests/fixtures/` prints a diff and a base64
   copy of the real output, from which that file is refreshed.
 
-The release workflow (`.github/workflows/release.yml`) runs the test stage at each release tag;
-CONTRIBUTING.md, Releasing, describes it. The system stage runs on the release's merge commit in
-`main` instead, because the release workflow stands at a path the standard owns.
+The release workflow (`.github/workflows/release.yml`) runs all of `ci.yml`, both system jobs
+included, on the release commit before it builds the release; CONTRIBUTING.md, Releasing,
+describes it.
 
 ## What the tests cannot show
 
