@@ -4,7 +4,7 @@ image-backup makes a live, incremental backup of a running Raspberry Pi into a s
 that you can write to an SD card or SSD and boot. It is for a Pi that runs Raspberry Pi OS or
 Debian and backs itself up every night, from root's crontab, onto an external disk.
 
-Hosts install published, signed releases only, never `main` ([Get it](#get-it)).
+Hosts install published, sealed releases only, never `main` ([Get it](#get-it)).
 
 ## What it does
 
@@ -101,7 +101,7 @@ Tools:
 - A run that cannot find one of the disk, filesystem, mount, copy or check tools it runs on PATH
   exits 75 and names it. It never prompts and installs nothing.
 - `--freeze-copy` also needs `fsfreeze` and `setsid` from `util-linux`.
-- git and ssh-keygen check the SSH signature of each release tag with `git verify-tag`.
+- git and ssh-keygen check the SSH signature of each release's seal with `git verify-tag`.
 
 The backup disk:
 
@@ -127,8 +127,9 @@ A host keeps a release as a git checkout in `/opt/image-backup` and runs it thro
    `/etc/image-backup/allowed_signers`. If GitHub lists more than one signing key, stop and ask the
    maintainer.
 3. Clone the repository to `/opt/image-backup` without checking anything out.
-4. Check that the release is published, and verify its tag. Never install a draft, a pre-release
-   or a tag that the Releases page does not list. Go on only if every check holds.
+4. Check that the release is published, and verify its seal `seal/vX.Y.Z`; a release up to 3.2.0
+   has none, and its own tag is verified instead. Never install a draft, a pre-release or a tag
+   that the Releases page does not list. Go on only if every check holds.
 5. Check the tag out, link the script and run `image-backup --version`.
 
 The same page says how to [update](docs/install.md#update), [roll back](docs/install.md#roll-back)
@@ -284,7 +285,6 @@ it with `--freeze-copy` ([Freeze copy](docs/freeze-copy.md)).
 - `docs/`: the details pages.
 - `tests/`: the bats suites, their stubs, fixtures and golden files.
 - `ci/`: the scripts CI runs, and the Debian image of the system stage.
-- `tools/`: the maintainer's release tools.
 - `.github/`: the workflows and the repository standard's copies.
 - `.githooks/`: the hooks that check every commit and push.
 

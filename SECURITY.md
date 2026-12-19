@@ -18,32 +18,59 @@ then **Report a vulnerability**. Do not open a public issue.
   included. Store them on trusted storage, and never commit or upload them; `.gitignore` blocks
   `*.img`.
 
-## Releases
+<!-- standard:begin sealed-releases -->
+## Sealed releases
 
-- **The tag.** Each release is a GitHub release, published by the maintainer, of an annotated tag
-  `vX.Y.Z` with the message `image-backup vX.Y.Z`. The tag is signed with the maintainer's
-  passphrase-protected SSH key, the same for the releases of all their repositories. Its public
-  key is the only SSH signing key of the GitHub account that owns this repository.
-- **GitHub's check.** GitHub verifies a tag's signature against the signing keys of the account on
-  which the tagger email is verified. That ties the tag to an account, not to the release key: a
-  tag that another account with push access signs with its own key shows as verified too.
-- **Signing.** `tools/release-tag` signs a tag only on the merge commit of a release pull request
-  on `main`, after the release metadata there passes. Before it pushes the tag, it checks that the
-  signature verifies for the principal `maintainer` in the maintainer's allowed signers file.
-- **The release workflow** checks every pushed tag through the GitHub API before it creates a
-  draft release. It accepts any tag that GitHub verifies, so it does not check which key signed it.
-- **Immutable releases** are turned on before the first release. Once a release is published:
-  - its tag cannot be moved, nor deleted while the release exists;
-  - files attached to it cannot change;
-  - its tag name can never be used again, even after the release is deleted.
+The maintainer seals each release of this repository, and the maintainer's own hosts install a
+release only when it is sealed. Anyone else downloads and installs a release without a seal: the
+seal guards the maintainer's hosts and is no condition for using the software.
 
-  Its title, its notes and its pre-release mark can still be edited, and the release itself can be
-  deleted.
-- **Hosts** install only published releases that are not marked as pre-releases, never `main`
-  ([docs/install.md](docs/install.md)). Before a host installs one, `git verify-tag` must verify
-  its tag against the release key in the host's own allowed signers file. Only this check ties a
-  release to the release key. A host takes that key from GitHub, where it is the account's only
-  signing key, and confirms its fingerprint with the maintainer outside GitHub.
+A seal is an annotated tag `seal/vX.Y.Z` on the commit of the published release `vX.Y.Z`. Its
+message is `<repository> vX.Y.Z`, and it is signed with the maintainer's offline SSH key.
+
+The maintainer seals after the publish, with a seal tool that first checks the release:
+
+- it is published and immutable, neither a draft nor a pre-release;
+- GitHub Actions drafted it;
+- its commit is on `main`, and its `verify` run is green;
+- `SEAL=yes` is set once in `.github/standard.conf` at that commit. The tool refuses a release
+  made before the repository set `SEAL=yes`.
+
+Each of the maintainer's hosts checks the seal with `git verify-tag` against its own root-owned
+list of allowed signers. It also checks:
+
+- the seal's message;
+- that the seal and `vX.Y.Z` name the same commit, and that this commit is on `main`;
+- that no tag it has seen has moved;
+- that the version is newer.
+
+It needs no GitHub token for any of these checks and calls no API.
+
+A host that runs a release pinned in its own files may instead have the seal verified on the
+reviewed change that moves the pin, before the pin moves. The Release contract in
+`CONTRIBUTING.md` then says how.
+
+How the seal protects the hosts:
+
+- A stolen GitHub token or session can publish a release but cannot seal it, so none of the
+  maintainer's hosts installs that release.
+- A seal never moves and is never deleted. A tag ruleset on GitHub refuses to delete or move any
+  `seal/*` tag, for every login, and the maintainer's regular audit checks that it is in place.
+- A release that the maintainer's hosts must not install stays unsealed, or is held on them as
+  the Release contract in `CONTRIBUTING.md` says.
+<!-- standard:end sealed-releases -->
+
+## Release checks
+
+- **The release tag.** GitHub creates `vX.Y.Z` when the maintainer publishes the draft that the
+  release workflow made. The maintainer's signature is the seal `seal/vX.Y.Z`, not the release tag.
+- **Immutable releases** are on. Once a release is published, its tag cannot be moved, nor deleted
+  while the release exists, and its assets cannot change.
+- **Releases up to 3.2.0** came before the seal. Each is the annotated tag `vX.Y.Z` with the
+  message `image-backup vX.Y.Z`, signed with the same key that signs the seals; a host checks it
+  with `git verify-tag` ([docs/install.md](docs/install.md)).
+- **The key.** A host takes the key from GitHub, where it is the account's only signing key, and
+  confirms its fingerprint with the maintainer outside GitHub.
 
 ## What the run protects
 
@@ -81,8 +108,9 @@ to the host.
 
 ## Network
 
-The script makes no network connection. Installing and updating fetch signed tags from this
-repository over git, and the host checks each tag's signature ([docs/install.md](docs/install.md)).
+The script makes no network connection. Installing and updating fetch the release and seal tags
+from this repository over git, and the host checks the signature before it installs
+([docs/install.md](docs/install.md)).
 
 ## Data that stays private
 

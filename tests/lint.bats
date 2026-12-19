@@ -2,11 +2,10 @@
 # -------------------------------------------------------
 # image-backup lint checks
 #
-# Syntax-checks image-backup and every script under tools/, and checks that git records each
-# tool as executable. Holds the script's ShellCheck findings to the per-code counts in
-# tests/shellcheck-baseline.txt, so existing findings may only shrink, and allows the
-# scripts under tools/ none. Holds every script under ci/ and the container test helpers to
-# bash -n, ShellCheck with no findings and the git modes CI needs.
+# Syntax-checks image-backup and holds its ShellCheck findings to the per-code counts in
+# tests/shellcheck-baseline.txt, so existing findings may only shrink. Holds every script under
+# ci/ and the container test helpers to bash -n, ShellCheck with no findings and the git modes CI
+# needs.
 # -------------------------------------------------------
 
 load helpers
@@ -17,18 +16,6 @@ BASELINE="$TESTS_DIR/shellcheck-baseline.txt"
 # names.
 setup_file() {
     clear_git_repo_env
-}
-
-# Set TOOLS to the path of every file under tools/, relative to the repository root, and
-# fail if there is none.
-find_tools() {
-    local path
-    TOOLS=()
-    shopt -s globstar
-    for path in "$REPO_DIR"/tools/**; do
-        [[ -f "$path" ]] && TOOLS+=("${path#"$REPO_DIR"/}")
-    done
-    (( ${#TOOLS[@]} > 0 ))
 }
 
 # Set CI_SHELL to every file under ci/ that starts with #!, plus the container test helpers,
@@ -57,44 +44,6 @@ assert_git_mode() {
 
 @test "image-backup passes a bash -n syntax check" {
     run bash -n "$REPO_DIR/image-backup"
-    [ "$status" -eq 0 ]
-    [ -z "$output" ]
-}
-
-@test "Every script under tools/ passes a bash -n syntax check" {
-    local tool
-    find_tools
-    for tool in "${TOOLS[@]}"; do
-        run bash -n "$REPO_DIR/$tool"
-        if [[ "$status" -ne 0 || -n "$output" ]]; then
-            printf '%s: exit status %s\n%s\n' "$tool" "$status" "$output" >&2
-            return 1
-        fi
-    done
-}
-
-# CI runs each tool by its path, so git must record it as executable. Git Bash runs any file
-# that starts with #!, so once git tracks a tool its recorded mode is checked too.
-@test "Every script under tools/ is executable, and git records it as 100755 once it tracks it" {
-    local tool entry
-    find_tools
-    for tool in "${TOOLS[@]}"; do
-        if [[ ! -x "$REPO_DIR/$tool" ]]; then
-            printf '%s is not executable\n' "$tool" >&2
-            return 1
-        fi
-        entry="$(cd "$REPO_DIR" && git ls-files --stage -- "$tool" 2>/dev/null)" || entry=""
-        if [[ -n "$entry" && "$entry" != "100755 "* ]]; then
-            printf 'git records %s; stage it with git add --chmod=+x\n' "$entry" >&2
-            return 1
-        fi
-    done
-}
-
-@test "ShellCheck reports nothing in any script under tools/" {
-    command -v shellcheck > /dev/null || skip "shellcheck is not on PATH"
-    find_tools
-    run_shellcheck -x -f gcc "${TOOLS[@]}"
     [ "$status" -eq 0 ]
     [ -z "$output" ]
 }

@@ -1,228 +1,272 @@
-# Turns a pushed vX.Y.Z tag into a draft release: checks the signed tag and the changelog, runs
-# the tests at the tag and drafts the release with its changelog section, for the maintainer to
-# publish. Publishing starts an audit; a manual run rehearses the draft steps without a tag.
-# Actions are pinned to commit SHAs; Dependabot proposes updates.
+# Releases of the repository standard: the same file in every repository of the release
+# profile (.github/standard/MANIFEST); change it in repo-standard, never here. A merged release
+# pull request changes VERSION on main: meta checks that the release is pending, checks runs ci.yml
+# on that commit, build (zip, tar, stack) or build-image (image) builds it, attest attests it in a
+# public repository, and draft drafts the release, which the owner publishes in the browser.
+# Publishing or editing a release runs promote (the image kind's tags) and verify, which changes
+# nothing. A pull request that touches the release files gets a dry run that builds twice and
+# compares. A dispatch on main drafts a pending release again or repairs the image tags; with
+# rehearse, it rehearses the image path on any branch and drafts nothing.
 name: release
 
 on:
   push:
-    tags: ['v*']
-  release:
-    types: [published]
+    branches: [main]
+    paths: [VERSION]
   workflow_dispatch:
+    inputs:
+      rehearse:
+        description: Image kind only. Build, push by digest, attest, tag "rehearsal"; no draft.
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - VERSION
+      - .gitattributes
+      - .github/standard.conf
+      - .github/workflows/release.yml
+      - .github/workflows/image.yml
+      - '.github/standard/bin/release-*'
+      - .github/standard/bin/lib.bash
+      - .github/standard/bin/conf
+      - 'ci/release-*'
+  release:
+    types: [published, edited]
 
 permissions: {}
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('release-dry-run-{0}', github.ref) || github.event_name == 'release' && format('release-published-{0}', github.run_id) || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  verify:
-    if: github.event_name == 'push'
+  meta:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      kind: ${{ steps.conf.outputs.kind }}
+      runner: ${{ steps.conf.outputs.release-runner }}
+      public: ${{ steps.conf.outputs.public }}
+      rehearse: ${{ steps.conf.outputs.rehearse }}
+      version: ${{ steps.meta.outputs.version }}
+      state: ${{ steps.meta.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: conf
+        env:
+          EVENT: ${{ github.event_name }}
+          WORKFLOW: ${{ github.workflow }}
+          PRIVATE: ${{ github.event.repository.private }}
+          REHEARSE: ${{ inputs.rehearse }}
+        run: .github/standard/bin/conf --ci >> "$GITHUB_OUTPUT"
+      - id: meta
+        name: VERSION, CHANGELOG.md and the release tags
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          args=(--event "$EVENT") below=()
+          # An edit of an older release checks out its tag, and the newer tags are not part of it.
+          [[ $EVENT != release ]] || args+=(--release "$TAG") below=(--merged HEAD)
+          git tag --list "${below[@]}" 'v*' | .github/standard/bin/release-meta check "${args[@]}" >> "$GITHUB_OUTPUT"
+
+  dry-run:
+    needs: meta
+    if: github.event_name == 'pull_request' && contains(fromJSON('["zip", "tar", "stack"]'), needs.meta.outputs.kind)
+    runs-on: ${{ needs.meta.outputs.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build twice and compare every file
+        run: .github/standard/bin/release-build --dry-run --out "$RUNNER_TEMP/release-build"
+
+  checks:
+    needs: meta
+    if: >-
+      github.event_name != 'pull_request' && github.event_name != 'release' &&
+      github.ref == 'refs/heads/main' && needs.meta.outputs.state == 'pending' &&
+      needs.meta.outputs.rehearse != 'true'
+    permissions:
+      contents: read
+      pull-requests: read     # the called standard job asks for it, and a call may not grant less
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [meta, checks]
+    if: contains(fromJSON('["zip", "tar", "stack"]'), needs.meta.outputs.kind)
+    runs-on: ${{ needs.meta.outputs.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the release of main
+        run: .github/standard/bin/release-build --out release-build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release-build/
+          if-no-files-found: error
+          retention-days: 5
+
+  build-image:
+    needs: [meta, checks]
+    if: >-
+      !cancelled() && needs.meta.result == 'success' && needs.meta.outputs.kind == 'image' &&
+      (needs.checks.result == 'success' || needs.meta.outputs.rehearse == 'true')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      push: true
+      version: ${{ needs.meta.outputs.version }}
+
+  attest:
+    needs: [meta, build, build-image]
+    if: >-
+      !cancelled() && needs.meta.outputs.public == 'true' &&
+      (needs.build.result == 'success' || needs.build-image.result == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
-      contents: read
-    env:
-      TAG: ${{ github.ref_name }}
-    outputs:
-      tag_object: ${{ steps.gate.outputs.tag_object }}
-      commit: ${{ steps.gate.outputs.commit }}
+      attestations: write
+      id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # origin/main for the ancestry check and every tag for release-meta. release-gate
-          # reads the tag itself from the API, which shows what GitHub holds.
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check the tag through the GitHub API
-        id: gate
+          name: release
+          path: release-build
+      - id: image
+        name: The image and digest that image.json names
+        if: needs.meta.outputs.kind == 'image'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: tools/release-gate tag "$TAG" >> "$GITHUB_OUTPUT"
-      - name: Check the version, changelog and tags
-        run: git tag --list 'v*' | tools/release-meta check --release "$TAG"
-
-  # The standard's ci.yml is not called here: its behaviour on a tag push cannot be rehearsed, so
-  # this job runs the same test stage itself.
-  tests:
-    if: github.event_name == 'push'
-    needs: verify
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          digest=$(sed -n 's/^  "digest": "\(sha256:[0-9a-f]\{64\}\)",$/\1/p' release-build/assets/image.json)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::image.json names no digest"; exit 1; }
+          printf 'name=ghcr.io/%s\ndigest=%s\n' "${REPOSITORY,,}" "$digest" >> "$GITHUB_OUTPUT"
+      - if: needs.meta.outputs.kind != 'image'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          fetch-depth: 0
-          persist-credentials: false
-      - run: .github/standard/bin/run-stage test
+          subject-path: release-build/assets/*
+      - if: needs.meta.outputs.kind == 'image'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: false
 
   draft:
-    if: github.event_name == 'push'
-    needs: [verify, tests]
+    needs: [meta, build, build-image, attest]
+    if: >-
+      !cancelled() && needs.meta.outputs.rehearse != 'true' &&
+      (needs.build.result == 'success' || needs.build-image.result == 'success') &&
+      contains(fromJSON('["success", "skipped"]'), needs.attest.result)
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write
-    concurrency:
-      group: release-draft
-      cancel-in-progress: false
-    env:
-      TAG: ${{ github.ref_name }}
-      TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
-      COMMIT: ${{ needs.verify.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Refuse a tag that has a release already
+          sparse-checkout: |
+            .github/standard/bin
+          sparse-checkout-cone-mode: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release-build
+      - name: Draft the release for the owner to publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          # The list holds drafts too, since the token can push, and any failure stops the job.
-          if ! ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .id')"; then
-            echo "::error::Cannot list the releases of $GH_REPO."
-            exit 1
-          fi
-          if [[ -n "$ids" ]]; then
-            echo "::error::A release of $TAG exists already, as a draft or published: id ${ids//$'\n'/, }."
-            exit 1
-          fi
-      - name: Write the release notes
-        run: |
-          {
-            tools/release-meta notes "${TAG#v}"
-            printf '\nSigned tag object %s on commit %s.\n' "$TAG_OBJECT" "$COMMIT"
-          } > "$RUNNER_TEMP/notes.md"
-      - name: Create the draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          # The tag may have been deleted and pushed again since the verify job read it.
-          object="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)"
-          if [[ "$object" != "$TAG_OBJECT" ]]; then
-            echo "::error::refs/tags/$TAG names $object now, not the tag object $TAG_OBJECT that the verify job checked."
-            exit 1
-          fi
-          gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
-          state="$(gh release view "$TAG" --json tagName,isDraft --jq '"\(.tagName) \(.isDraft)"')"
-          if [[ "$state" != "$TAG true" ]]; then
-            echo "::error::The release read back for $TAG is '$state', not a draft of $TAG."
-            exit 1
-          fi
-          echo "::notice::Draft release $TAG is ready: review it under Releases, then publish it."
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: .github/standard/bin/release-draft --dir release-build
 
-  audit:
-    if: github.event_name == 'release'
+  promote:
+    needs: [meta, build-image]
+    if: >-
+      !cancelled() && needs.meta.result == 'success' && needs.meta.outputs.kind == 'image' &&
+      (github.event_name == 'release' ||
+      (needs.meta.outputs.rehearse == 'true' && needs.build-image.result == 'success') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      needs.meta.outputs.state == 'released'))
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
-    env:
-      TAG: ${{ github.ref_name }}
-      FIX: >-
-        If a line above names an API error (cannot read ...), a gpgverify_ reason or a release
-        that is not immutable yet, run this job again. If it fails again, follow the Releasing
-        section of CONTRIBUTING.md: mark this release as a pre-release and publish a patch
-        release.
+      packages: write
     steps:
-      # The default ref of a release event is the release's tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Check the tag and the published release through the GitHub API
+          sparse-checkout: |
+            .github/standard/bin
+          sparse-checkout-cone-mode: true
+      - if: needs.meta.outputs.rehearse == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release-build
+      - name: Tag the digest of the release, or of the rehearsal
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REHEARSE: ${{ needs.meta.outputs.rehearse }}
+          TAG: ${{ github.event.release.tag_name || format('v{0}', needs.meta.outputs.version) }}
         run: |
-          if ! tools/release-gate published "$TAG"; then
-            echo "::error::The audit of the published release $TAG failed. $FIX"
-            exit 1
-          fi
-      - name: Check the version, changelog and tags
-        run: |
-          # Only the tags the release contains count, so a later release tag cannot fail it.
-          if ! git tag --list 'v*' --merged "$TAG" | tools/release-meta check --release "$TAG"; then
-            echo "::error::The audit of the version and changelog of $TAG failed. $FIX"
-            exit 1
+          if [[ $REHEARSE == true ]]; then
+            .github/standard/bin/release-promote --rehearse --dir release-build/assets
+          else
+            .github/standard/bin/release-promote --tag "$TAG"
           fi
 
-  rehearsal:
-    if: github.event_name == 'workflow_dispatch'
+  verify:
+    needs: [meta, promote]
+    if: >-
+      !cancelled() && github.event_name == 'release' && needs.meta.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.promote.result)
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
-      contents: write
-    env:
-      NAME: rehearsal-${{ github.run_id }}
+      attestations: read
+      contents: read
+      packages: read
     steps:
-      - name: Rehearse the draft job's gh calls on a draft release without a tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/standard/bin
+            .githooks
+            ci
+          sparse-checkout-cone-mode: true
+      - name: Check the published release, read-only
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          PUBLIC: ${{ needs.meta.outputs.public }}
         run: |
-          # The release list the draft job reads, narrowed to those for the tag name NAME.
-          releases() {
-            gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.NAME) | .id'
-          }
-          before="$(releases)"
-          if [[ -n "$before" ]]; then
-            echo "::error::A release for the tag name $NAME exists before the rehearsal."
-            exit 1
-          fi
-          # --verify-tag refuses a tag that does not exist before it creates anything.
-          if out="$(gh release create "$NAME" --verify-tag --draft --title "$NAME" --notes "Never created." 2>&1)"; then
-            echo "::error::--verify-tag accepted $NAME, which has no tag."
-            exit 1
-          elif [[ "$out" != *"aborting due to --verify-tag flag"* ]]; then
-            echo "::error::--verify-tag failed for another reason than the missing tag: $out"
-            exit 1
-          fi
-          # A draft for a tag that does not exist creates no tag until it is published.
-          gh release create "$NAME" --draft --target "$GITHUB_SHA" --title "$NAME" \
-            --notes "A rehearsal of the release workflow, deleted at once."
-          # GitHub's release list can trail the write by a few seconds, so read it up to ten
-          # times, 3 s apart, before calling the draft missing.
-          listed=""
-          for _ in 1 2 3 4 5 6 7 8 9 10; do
-            listed="$(releases)" || listed=""
-            [[ -n "$listed" ]] && break
-            sleep 3
-          done
-          state="$(gh release view "$NAME" --json tagName,isDraft --jq '"\(.tagName) \(.isDraft)"')" \
-            || state=unreadable
-          gh release delete "$NAME" --yes
-          if [[ -z "$listed" ]]; then
-            echo "::error::The release list does not show the draft $NAME after 30 seconds, so the draft job could miss a draft."
-            exit 1
-          fi
-          if [[ "$state" != "$NAME true" ]]; then
-            echo "::error::The rehearsal release read back as '$state', not a draft for the tag name $NAME."
-            exit 1
-          fi
-          echo "::notice::--verify-tag refused the missing tag $NAME; a draft release for it was created, listed, read back and deleted."
-      - name: Delete any draft the rehearsal left, and check that it left no tag
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          left="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.NAME) | .id')"
-          if [[ -n "$left" ]]; then
-            gh release delete "$NAME" --yes
-            echo "::error::The rehearsal left a release for the tag name $NAME; it is now deleted."
-            exit 1
-          fi
-          if found="$(gh api "repos/$GH_REPO/git/ref/tags/$NAME" 2>&1)"; then
-            echo "::error::The rehearsal left a tag $NAME; delete it by hand."
-            exit 1
-          elif [[ "$found" != *"(HTTP 404)"* ]]; then
-            echo "::error::Cannot check for a tag $NAME: $found"
-            exit 1
-          fi
-          echo "::notice::The repository holds no release and no tag for $NAME."
+          args=(--tag "$TAG")
+          [[ $PUBLIC != true ]] || args+=(--public)
+          .github/standard/bin/release-verify "${args[@]}"
