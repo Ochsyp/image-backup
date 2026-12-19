@@ -34,7 +34,7 @@ bats tests/
 | `tests/release-meta.bats` | `tools/release-meta`, on the repository and on made-up changelogs |
 | `tests/lint.bats` | syntax and ShellCheck of the script, `tools/` and `ci/` |
 | `tests/harness.bats` | the test helpers on their own |
-| `tests/ci-system.bats` | `ci/system`, with stub `git` and `docker` |
+| `tests/ci-system.bats` | `ci/system`, with stub `git`, `docker` and `uname` |
 
 More on some of them:
 
@@ -114,10 +114,15 @@ stages:
 | Stage | Runs |
 |---|---|
 | test, `ci/test` | this suite, with the pinned bats and the ShellCheck version the baseline was made with |
-| system, `ci/system` | the suites in `tests/container`, on the real disk tools of a Debian bookworm image |
+| system, `ci/system` | the suites in `tests/container`, on the real disk tools of a Debian bookworm image, once on amd64 and once on arm64 |
 
 The system stage builds the image from `ci/bookworm`, pinned by digest; Dependabot refreshes it
 monthly. It runs on the real tools because stubs cannot show what they do.
+
+The stage runs once on amd64 and once on GitHub's arm64 runner, the Pi's architecture. The arm64
+job covers the arm64 disk tools and rsync, and an arm64 kernel's loop devices, ext4, vfat and
+fsfreeze. It does not cover the Pi's own kernel or SD card. Each job builds the image for its
+own architecture, and `ci/system` stops before any run if the image would run through emulation.
 
 | Suite | Container | What it runs |
 |---|---|---|
