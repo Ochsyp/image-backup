@@ -42,7 +42,7 @@
 # =======================================================
 # The release version in X.Y.Z form; only a release changes it. tools/release-meta reads
 # this line as text rather than running the script, so it stays one plain assignment.
-VERSION="3.2.0"
+VERSION="3.2.1"
 LOGFILE="${IB_LOGFILE:-/var/log/image-backup.log}"
 # The root rsync's --log-file, one line per path it changes, so the log itself gets only the
 # --stats summary. backup() empties it and makes it root's alone before each copy.

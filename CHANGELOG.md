@@ -9,6 +9,8 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-19
+
 ### Added
 
 - CI's system stage also runs on GitHub's arm64 runner, the Pi's architecture: all four container
@@ -45,5 +47,6 @@ new.
 - The README, CONTRIBUTING and SECURITY are shorter and plainer, with tables, lists and diagrams.
 - Repository standard 2.2.2, for a public repository.
 
-[Unreleased]: https://github.com/Ochsyp/image-backup/compare/v3.2.0...HEAD
+[Unreleased]: https://github.com/Ochsyp/image-backup/compare/v3.2.1...HEAD
+[3.2.1]: https://github.com/Ochsyp/image-backup/compare/v3.2.0...v3.2.1
 [3.2.0]: https://github.com/Ochsyp/image-backup/releases/tag/v3.2.0
