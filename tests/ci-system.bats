@@ -2,9 +2,10 @@
 # -------------------------------------------------------
 # ci/system tests
 #
-# Runs ci/system with stub git and docker first on PATH, so the standard's install-tools
-# "clones" a bats that only prints its version. Checks the four docker run lines, that bats
-# comes from install-tools, and that a failing install, build, run or TAP stream fails the script.
+# Runs ci/system with stub git, docker and uname first on PATH, so the standard's install-tools
+# "clones" a bats that only prints its version. Checks the build for the machine's own
+# architecture, the four docker run lines, that bats comes from install-tools, and that a failing
+# install, build, run or TAP stream, or an image of another architecture, fails the script.
 # -------------------------------------------------------
 
 load helpers
@@ -20,6 +21,7 @@ setup() {
     : > "$STUB_STATE/git.log"
     write_git_stub
     write_docker_stub
+    write_uname_stub
     export STUB_STATE IMAGE_ID BATS_PIN RUNNER_TEMP="$BATS_TEST_TMPDIR"
     # install-tools would add its folder to a real job's later steps.
     unset GITHUB_PATH
@@ -48,7 +50,8 @@ EOF
 }
 
 # A docker that logs each call as one line, writes IMAGE_ID to the --iidfile of a build (or
-# fails it with STUB_BUILD_FAIL), and answers each run with the TAP and exit status found in
+# fails it with STUB_BUILD_FAIL), answers image inspect with STUB_PLATFORM or linux/amd64, and
+# answers each run with the TAP and exit status found in
 # state/files.tap and state/files.rc, or the integration, wholerun or nights ones, else a clean
 # two-test stream.
 write_docker_stub() {
@@ -64,6 +67,7 @@ case "$1" in
             shift
         done
         ;;
+    image) printf '%s\n' "${STUB_PLATFORM:-linux/amd64}" ;;
     run)
         case "$*" in
             *files.bats*) name=files ;;
@@ -78,6 +82,16 @@ case "$1" in
 esac
 EOF
     chmod +x "$STUB_BIN/docker"
+}
+
+# A uname that answers -m with STUB_MACHINE or x86_64.
+write_uname_stub() {
+    cat > "$STUB_BIN/uname" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == -m ]] || exit 2
+printf '%s\n' "${STUB_MACHINE:-x86_64}"
+EOF
+    chmod +x "$STUB_BIN/uname"
 }
 
 # Run ci/system from the repository root with the stubs first on PATH.
@@ -100,19 +114,46 @@ set_tap() {
 @test "ci/system builds ci/bookworm by itself and runs the image four times: files, integration, wholerun, nights" {
     run_ci_system
     [ "$status" -eq 0 ]
-    [[ "$(docker_line 1)" == "build --quiet --iidfile "*" ci/bookworm" ]]
-    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 5 ]
-    [[ "$(docker_line 2)" == *" $TOOLS/bin/bats --tap tests/container/files.bats" ]]
-    [[ "$(docker_line 3)" == *" $TOOLS/bin/bats --tap tests/container/integration.bats" ]]
-    [[ "$(docker_line 4)" == *" $TOOLS/bin/bats --tap tests/container/wholerun.bats" ]]
-    [[ "$(docker_line 5)" == *" $TOOLS/bin/bats --tap tests/container/nights.bats" ]]
+    [[ "$(docker_line 1)" == "build --quiet --platform linux/amd64 --iidfile "*" ci/bookworm" ]]
+    [ "$(docker_line 2)" = "image inspect --format {{.Os}}/{{.Architecture}} $IMAGE_ID" ]
+    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 6 ]
+    [[ "$(docker_line 3)" == *" $TOOLS/bin/bats --tap tests/container/files.bats" ]]
+    [[ "$(docker_line 4)" == *" $TOOLS/bin/bats --tap tests/container/integration.bats" ]]
+    [[ "$(docker_line 5)" == *" $TOOLS/bin/bats --tap tests/container/wholerun.bats" ]]
+    [[ "$(docker_line 6)" == *" $TOOLS/bin/bats --tap tests/container/nights.bats" ]]
+    [[ "$output" == *"ci/system: the suites run on linux/amd64, natively"* ]]
+}
+
+@test "On an arm64 machine ci/system builds and runs the arm64 image" {
+    STUB_MACHINE=aarch64 STUB_PLATFORM=linux/arm64 run_ci_system
+    [ "$status" -eq 0 ]
+    [[ "$(docker_line 1)" == "build --quiet --platform linux/arm64 --iidfile "*" ci/bookworm" ]]
+    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 6 ]
+    [[ "$output" == *"ci/system: the suites run on linux/arm64, natively"* ]]
+}
+
+@test "ci/system fails and runs nothing when the image is of another architecture, so never through emulation" {
+    STUB_MACHINE=aarch64 STUB_PLATFORM=linux/amd64 run_ci_system
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"the image is linux/amd64, not linux/arm64"* ]]
+    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 2 ]
+    STUB_MACHINE=x86_64 STUB_PLATFORM=linux/arm64 run_ci_system
+    [ "$status" -ne 0 ]
+    ! grep -q '^run ' "$STUB_STATE/docker.log"
+}
+
+@test "ci/system fails and builds nothing on a machine that is neither amd64 nor arm64" {
+    STUB_MACHINE=riscv64 run_ci_system
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"runs on amd64 or arm64 only, not on riscv64"* ]]
+    [ ! -s "$STUB_STATE/docker.log" ]
 }
 
 @test "Every docker run line drops the container, cuts the network, mounts the checkout read-only and names the image by its ID" {
     local n line
     run_ci_system
     [ "$status" -eq 0 ]
-    for n in 2 3 4 5; do
+    for n in 3 4 5 6; do
         line="$(docker_line "$n")"
         [[ "$line" == "run --rm "* ]]
         [[ "$line" == *" --network none "* ]]
@@ -128,7 +169,7 @@ set_tap() {
     local n line
     run_ci_system
     [ "$status" -eq 0 ]
-    for n in 2 3 4 5; do
+    for n in 3 4 5 6; do
         line="$(docker_line "$n")"
         [[ "$line" != *'--device'* ]]
         [[ "$line" != *':/dev'* ]]
@@ -139,10 +180,10 @@ set_tap() {
 @test "Only the integration, whole-run and nights runs are privileged" {
     run_ci_system
     [ "$status" -eq 0 ]
-    [[ "$(docker_line 2)" != *'--privileged'* ]]
-    [[ "$(docker_line 3)" == *" --privileged "*" $IMAGE_ID "* ]]
+    [[ "$(docker_line 3)" != *'--privileged'* ]]
     [[ "$(docker_line 4)" == *" --privileged "*" $IMAGE_ID "* ]]
     [[ "$(docker_line 5)" == *" --privileged "*" $IMAGE_ID "* ]]
+    [[ "$(docker_line 6)" == *" --privileged "*" $IMAGE_ID "* ]]
 }
 
 @test "ci/system takes bats from install-tools, which clones bats-core at its tag and checks the commit" {
@@ -168,7 +209,7 @@ set_tap() {
     set_tap files $'1..2\nok 1 a\nok 2 b # skip no tool'
     run_ci_system
     [ "$status" -ne 0 ]
-    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 5 ]
+    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 6 ]
 }
 
 @test "ci/system fails on a test that is not ok in the integration run" {
@@ -208,5 +249,5 @@ set_tap() {
     printf '1\n' > "$STUB_STATE/files.rc"
     run_ci_system
     [ "$status" -ne 0 ]
-    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 5 ]
+    [ "$(wc -l < "$STUB_STATE/docker.log")" -eq 6 ]
 }

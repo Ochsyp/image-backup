@@ -9,6 +9,12 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 
 ## [Unreleased]
 
+### Added
+
+- CI's system stage also runs on GitHub's arm64 runner, the Pi's architecture: all four container
+  suites on Debian bookworm arm64, on every pull request. `ci/system` builds the image for the
+  runner's own architecture and stops if it would run through emulation.
+
 ## [3.2.0] - 2026-12-17
 
 The first public release, under the MIT licence. The script works as in 3.1.0; the documents are

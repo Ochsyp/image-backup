@@ -143,8 +143,8 @@ CI runs on every pull request and every push to `main` (`ci.yml`). SECURITY.md, 
 says what it checks.
 
 - Its test stage `ci/test` runs `bats tests/` with the pinned bats and ShellCheck.
-- Its system stage `ci/system` runs `tests/container` on Debian bookworm's real disk tools. It
-  needs root and Docker, so it runs only in CI.
+- Its system stage `ci/system` runs `tests/container` on Debian bookworm's real disk tools, on
+  amd64 and on arm64, the Pi's architecture. It needs root and Docker, so it runs only in CI.
 - Both fail on any skipped test.
 - The release workflow runs only the test stage. The system stage runs on every pull request and
   every push to `main` through `ci.yml`.

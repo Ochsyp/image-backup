@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # ci/system of image-backup (the repository standard's ci/ interface): the suites in
 # tests/container on the real disk tools of Debian bookworm, the base of Raspberry Pi OS 12,
-# because stubs cannot show what those tools do. The image comes from ci/bookworm and is run by its ID, four
+# because stubs cannot show what those tools do. It runs on the runner's own architecture, amd64
+# or arm64 (the Pi's), as CI_SYSTEM_ARCH gives one job each, and never through emulation, which
+# would test the other kernel again. The image comes from ci/bookworm and is run by its ID, four
 # times: files.bats with the default privileges, then integration.bats, wholerun.bats and
 # nights.bats privileged so that they can attach loop devices. wholerun.bats and nights.bats
 # change the container's own files, so each gets a fresh container. No run has a network, and each sees the checkout and bats
@@ -24,18 +26,41 @@ run_suite() {
     return "${rc:-0}"
 }
 
+# Print the runner's own architecture in Docker's naming, or fail on any other machine.
+native_arch() {
+    local machine
+    machine="$(uname -m)"
+    case "$machine" in
+        x86_64) printf 'amd64\n' ;;
+        aarch64 | arm64) printf 'arm64\n' ;;
+        *)
+            printf 'ci/system: runs on amd64 or arm64 only, not on %s\n' "$machine" >&2
+            return 1
+            ;;
+    esac
+}
+
 main() {
     set -euo pipefail
-    local bin iidfile image failed=0
+    local arch built bin iidfile image failed=0
     cd "$(dirname "${BASH_SOURCE[0]}")/.."
     WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/system.XXXXXX")"
     # install-tools puts bats below one folder and prints its bin/; the container gets that
     # whole folder at the same path, so the launcher in bin/ finds bats there.
     bin="$(.github/standard/bin/install-tools bats)"
     TOOLS="${bin%/bin}"
+    arch="$(native_arch)"
     iidfile="$WORK/image.id"
-    docker build --quiet --iidfile "$iidfile" ci/bookworm
+    docker build --quiet --platform "linux/$arch" --iidfile "$iidfile" ci/bookworm
     image="$(< "$iidfile")"
+    # An image of another architecture would run through emulation on this kernel.
+    built="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
+    if [[ "$built" != "linux/$arch" ]]; then
+        printf 'ci/system: the image is %s, not linux/%s; nothing runs through emulation\n' \
+            "$built" "$arch" >&2
+        return 1
+    fi
+    printf 'ci/system: the suites run on linux/%s, natively\n' "$arch"
 
     run_suite "$image" files || failed=1
     run_suite "$image" integration --privileged || failed=1
