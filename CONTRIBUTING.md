@@ -236,9 +236,10 @@ or edits or deletes a published one.
 - **What a release is.** The GitHub release `vX.Y.Z` of the commit on `main` that set `VERSION`.
   Its assets are the standard's archive `image-backup-X.Y.Z.tar.gz` and `SHA256SUMS`.
   - The archive holds the script, `VERSION`, `LICENSE`, README, CHANGELOG, SECURITY and `docs/`,
-    under the folder `image-backup-X.Y.Z/`, plus the standard's release manifest. The files that
-    `.gitattributes` marks `export-ignore` stay out: the tests, `ci/`, `.github/`, `.githooks/`,
-    `CONTRIBUTING.md`, `docs/writing.md` and the dotfiles.
+    under the folder `image-backup-X.Y.Z/`, plus the standard's release manifest
+    `image-backup-release.json`.
+  - The files that `.gitattributes` marks `export-ignore` stay out: the tests, `ci/`, `.github/`,
+    `.githooks/`, `CONTRIBUTING.md`, `docs/writing.md` and the dotfiles.
   - The archive is attested in this public repository.
 - **Where it is installed.** A host installs a release as a git checkout of its tag in
   `/opt/image-backup`, never `main`, and cron runs the script through the link
