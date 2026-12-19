@@ -1,0 +1,19 @@
+# Disk images and partial copies the tool writes. Never commit a backup.
+*.img
+*.img.*
+
+# Local test-run logs.
+*.log
+
+# The tool reads no secrets; this guards against committing one by accident.
+.env*
+
+# Editor and OS files.
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,0 +1,24 @@
+[INFO]  [TS] Tool versions: rsync  version 3.2.7  protocol version 31; e2fsck 1.47.0 (5-Feb-2023); GPT fdisk (sgdisk) version 1.0.9; sfdisk from util-linux 2.38.1
+[INFO]  [TS] Verifying <TMP>/pi.img read-only
+[INFO]  [TS] [SGDISK] No problems found. 2014 free sectors (1007.0 KiB) available in 1
+[INFO]  [TS] [SGDISK] segments, the largest of which is 2014 (1007.0 KiB) in size.
+[INFO]  [TS] Created read-only loop device /dev/loop0 for partition 1
+[INFO]  [TS] Created read-only loop device /dev/loop1 for partition 2
+[INFO]  [TS] [E2FSCK] Pass 1: Checking inodes, blocks, and sizes
+[INFO]  [TS] [E2FSCK] Pass 2: Checking directory structure
+[INFO]  [TS] [E2FSCK] Pass 3: Checking directory connectivity
+[INFO]  [TS] [E2FSCK] Pass 4: Checking reference counts
+[INFO]  [TS] [E2FSCK] Pass 5: Checking group summary information
+[INFO]  [TS] [E2FSCK] rootfs: 900000/1998848 files (0.2% non-contiguous), 7900000/7995392 blocks
+[INFO]  [TS] [E2FSCK] e2fsck 1.47.0 (5-Feb-2023)
+[INFO]  [TS] [FSCK-FAT] fsck.fat 4.2 (2021-01-31)
+[INFO]  [TS] [FSCK-FAT] /dev/loop0: 41 files, 20000/130812 clusters
+[INFO]  [TS] Mounted ROOT read-only at <TMP>/run/mnt
+[INFO]  [TS] Mounted BOOT read-only at <TMP>/run/mnt/boot/firmware
+[INFO]  [TS] Unmounted BOOT
+[INFO]  [TS] Unmounted ROOT
+[INFO]  [TS] Unmounted image and cleaned mount points
+[INFO]  [TS] Loop device /dev/loop0 removed
+[INFO]  [TS] Loop device /dev/loop1 removed
+[INFO]  [TS] Image <TMP>/pi.img passed verification
+[INFO]  [TS] Verify finished successfully

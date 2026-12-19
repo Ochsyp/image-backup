@@ -1,0 +1,2 @@
+[INFO]  [TS] Tool versions: rsync  version 3.2.7  protocol version 31; e2fsck 1.47.0 (5-Feb-2023); GPT fdisk (sgdisk) version 1.0.9; sfdisk from util-linux 2.38.1
+[ERROR] [TS] Image <TMP>/pi.img is missing - create it with -i

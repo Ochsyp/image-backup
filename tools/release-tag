@@ -1,0 +1,320 @@
+#!/bin/bash
+# -------------------------------------------------------
+# Release tag signing
+#
+# For the maintainer's workstation: signs the annotated tag vX.Y.Z "image-backup vX.Y.Z" on
+# the commit of origin/main that set VERSION to X.Y.Z, once release-meta passes there and the
+# maintainer agrees on the terminal, checks the signature, then pushes the tag on request. A
+# refusal exits 1 and leaves no tag; a usage error exits 64.
+# -------------------------------------------------------
+
+# =======================================================
+#                    GLOBAL SETTINGS
+# =======================================================
+# X.Y.Z without leading zeros, as tools/release-meta reads it.
+SEMVER='(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
+# What git verify-tag prints for a key that gpg.ssh.allowedSignersFile lists for the
+# principal maintainer, as the hosts' files do. An unlisted key prints "Good" without
+# "for PRINCIPAL", then "No principal matched.", and fails.
+GOOD_SIGNATURE_RE='^Good "git" signature for maintainer with [^ ]+ key SHA256:'
+TAG=""
+VERSION=""
+COMMIT=""
+TMP_DIR=""
+# The tag object this run created, set while cleanup must delete it: until the signature
+# verifies, and again after a failed push.
+CREATED=""
+
+# =======================================================
+#                       REPORTING
+# =======================================================
+
+# Print "release-tag: " and the text as one line to stderr.
+report() {
+    printf 'release-tag: %s\n' "$*" >&2
+}
+
+# Report why the release stops and exit 1; the EXIT trap removes what this run created.
+# Never returns.
+refuse() {
+    report "$*"
+    exit 1
+}
+
+# Print the usage text to stdout and return; the caller picks the stream and the exit
+# status.
+usage() {
+    echo "Usage: $0 vX.Y.Z"
+    echo "Signs the release tag vX.Y.Z on the commit of origin/main that set VERSION to X.Y.Z and"
+    echo "pushes it to origin, asking on the terminal before each step. Run it in a clone of the"
+    echo "repository set up for signing as the Releasing section of CONTRIBUTING.md describes."
+}
+
+# Report $1, print the usage text to stderr and exit 64. Never returns.
+usage_error() {
+    report "$1"
+    usage >&2
+    exit 64
+}
+
+# Delete the tag this run created if it is not verified, and the files extracted into
+# TMP_DIR. Runs at exit through the EXIT trap.
+cleanup() {
+    if [[ -n "$CREATED" ]]; then
+        git update-ref -d "refs/tags/$TAG" "$CREATED" 2> /dev/null
+    fi
+    if [[ -n "$TMP_DIR" ]]; then
+        rm -f "$TMP_DIR/image-backup" "$TMP_DIR/CHANGELOG.md" "$TMP_DIR/tools/release-meta"
+        rmdir "$TMP_DIR/tools" "$TMP_DIR" 2> /dev/null
+    fi
+}
+
+# =======================================================
+#                     PARSE CMDLINE
+# =======================================================
+
+# Parse "vX.Y.Z" and set TAG and VERSION. Exits 64 through usage_error on a missing or
+# malformed tag or a further argument.
+parse_args() {
+    (( $# )) || usage_error "no tag given"
+    [[ "$1" =~ ^v${SEMVER}$ ]] || usage_error "the tag must be vX.Y.Z, not $1"
+    (( $# == 1 )) || usage_error "unexpected argument: $2"
+    TAG="$1"
+    VERSION="${TAG#v}"
+}
+
+# =======================================================
+#                        CHECKS
+# =======================================================
+
+# Refuse unless stdin is a terminal, so that a person answers both questions. Tests pipe
+# the answers and set RELEASE_TAG_PIPED_ANSWERS=1, which the maintainer never sets.
+check_terminal() {
+    [[ -t 0 || "${RELEASE_TAG_PIPED_ANSWERS:-}" == 1 ]] \
+        || refuse "stdin is not a terminal; run release-tag in a terminal and answer its questions there"
+}
+
+# Refuse unless the current directory is in a git work tree with a remote named origin.
+check_repository() {
+    [[ "$(git rev-parse --is-inside-work-tree 2> /dev/null)" == true ]] \
+        || refuse "the current directory is not in a git work tree; run this in a clone of the repository"
+    git remote get-url origin > /dev/null 2>&1 || refuse "this clone has no remote named origin"
+}
+
+# Refuse unless this clone's own git config signs with SSH: gpg.format is ssh,
+# user.signingkey is set, and gpg.ssh.allowedSignersFile names a file that exists. The
+# global config does not count, as it may set up everyday signing with another key.
+check_signing_config() {
+    local format key signers
+    local setup="set up release signing in this clone as the Releasing section of CONTRIBUTING.md describes"
+    format="$(git config --local --get gpg.format)"
+    [[ "$format" == ssh ]] || refuse "git config --local gpg.format must be ssh${format:+, not $format}; $setup"
+    key="$(git config --local --get user.signingkey)"
+    [[ -n "$key" ]] || refuse "git config --local user.signingkey must name the release-signing key; $setup"
+    signers="$(git config --local --type=path --get gpg.ssh.allowedSignersFile)"
+    [[ -n "$signers" ]] || refuse "git config --local gpg.ssh.allowedSignersFile must name the allowed signers file; $setup"
+    [[ -f "$signers" ]] || refuse "the allowed signers file $signers does not exist; $setup"
+}
+
+# Fetch origin's branches and tags. git refuses to move a local tag that moved on origin
+# ("would clobber existing tag"), and that failure stops the release.
+fetch_origin() {
+    git fetch --tags origin \
+        || refuse "git fetch --tags origin failed; if it names a tag it would clobber, that tag moved on origin: find out why before any release"
+}
+
+# Refuse if tag TAG exists on origin or in this clone, or if another local vX.Y.Z tag is
+# missing on origin: the release-meta check and the commit list read the local tags, and the
+# release workflow reads origin's. The fetch has refused a tag that names another object.
+check_tags() {
+    local remote oid ref name
+    local -A on_origin=()
+    remote="$(git ls-remote --tags --refs origin 'refs/tags/v*')" \
+        || refuse "git ls-remote origin failed, so the tags on origin are unknown"
+    while read -r oid ref; do
+        [[ -n "$ref" ]] && on_origin[$ref]="$oid"
+    done <<< "$remote"
+    [[ -z "${on_origin[refs/tags/$TAG]-}" ]] || refuse "tag $TAG already exists on origin"
+    while IFS= read -r name; do
+        [[ "$name" =~ ^v${SEMVER}$ ]] || continue
+        if [[ -z "${on_origin[refs/tags/$name]-}" ]]; then
+            refuse "tag $name exists in this clone but not on origin; delete it with git tag -d $name if it is left over"
+        fi
+    done < <(git tag --list 'v*')
+}
+
+# Return 0 if image-backup at revision $1 holds the line VERSION="X.Y.Z" of this release;
+# 1 if not, or if $1 names nothing, as the first parent of a root commit does not.
+has_version_line() {
+    local content
+    content="$(git cat-file blob "$1:image-backup" 2> /dev/null)" || return 1
+    grep -Fqx "VERSION=\"$VERSION\"" <<< "$content"
+}
+
+# Set COMMIT to the one commit on the first-parent line of origin/main whose image-backup
+# holds VERSION="X.Y.Z" while its first parent's does not: the merge commit of the release
+# pull request. --first-parent diffs a merge against its first parent, so -G finds the
+# merge itself. Refuses when there is no such commit or more than one.
+find_release_commit() {
+    local pattern log c
+    local -a found=()
+    git rev-parse -q --verify refs/remotes/origin/main > /dev/null \
+        || refuse "this clone has no origin/main after the fetch"
+    # Anchored at both ends, so that VERSION="1.0.00" does not match 1.0.0.
+    pattern="^VERSION=\"${VERSION//./\\.}\"\$"
+    log="$(git log --first-parent --format=%H -G "$pattern" refs/remotes/origin/main -- image-backup)" \
+        || refuse "git log failed on origin/main"
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        if has_version_line "$c" && ! has_version_line "$c^1"; then
+            found+=("$c")
+        fi
+    done <<< "$log"
+    case "${#found[@]}" in
+        0) refuse "no commit on origin/main sets VERSION=\"$VERSION\" in image-backup; merge the release pull request first" ;;
+        1) COMMIT="${found[0]}" ;;
+        *) refuse "${#found[@]} commits on origin/main set VERSION=\"$VERSION\" in image-backup: ${found[*]}; find out why before any release" ;;
+    esac
+}
+
+# Extract image-backup, CHANGELOG.md and tools/release-meta at COMMIT into TMP_DIR and
+# refuse unless that commit's release-meta passes check --release TAG, with the release tags,
+# which check_tags matched with origin's, and TAG on stdin. release-meta prints its problems.
+check_release_meta() {
+    local file
+    TMP_DIR="$(mktemp -d)" || refuse "cannot create a temporary directory"
+    mkdir "$TMP_DIR/tools" || refuse "cannot create $TMP_DIR/tools"
+    for file in image-backup CHANGELOG.md tools/release-meta; do
+        git cat-file blob "$COMMIT:$file" > "$TMP_DIR/$file" 2> /dev/null \
+            || refuse "commit $COMMIT has no $file"
+    done
+    if ! { git tag --list 'v*'; printf '%s\n' "$TAG"; } \
+        | bash "$TMP_DIR/tools/release-meta" check --release "$TAG" --root "$TMP_DIR" > /dev/null; then
+        refuse "release-meta check --release $TAG fails at commit $COMMIT; a merged commit cannot change, so release the next version with the fix"
+    fi
+}
+
+# =======================================================
+#                     SIGN AND PUSH
+# =======================================================
+
+# Return 0 if version $1 is lower than version $2, both X.Y.Z as SEMVER matches them, so
+# each part is a plain decimal integer.
+version_lt() {
+    local -a a b
+    IFS=. read -r -a a <<< "$1"
+    IFS=. read -r -a b <<< "$2"
+    if (( a[0] != b[0] )); then (( a[0] < b[0] )); return; fi
+    if (( a[1] != b[1] )); then (( a[1] < b[1] )); return; fi
+    (( a[2] < b[2] ))
+}
+
+# Print the highest local tag vA.B.C below TAG, or nothing before the first release.
+previous_tag() {
+    local tag best=""
+    while IFS= read -r tag; do
+        [[ "$tag" =~ ^v${SEMVER}$ ]] || continue
+        version_lt "${tag#v}" "$VERSION" || continue
+        if [[ -z "$best" ]] || version_lt "${best#v}" "${tag#v}"; then
+            best="$tag"
+        fi
+    done < <(git tag --list 'v*')
+    printf '%s\n' "$best"
+}
+
+# Print the release commit with its subject and date, the previous release tag, and the
+# commits since that tag or, for a first release, the whole history.
+show_release() {
+    local previous
+    previous="$(previous_tag)"
+    git --no-pager log -1 --format="Release commit: %H%n  %s%n  committed %ci" "$COMMIT"
+    if [[ -n "$previous" ]]; then
+        printf 'Previous release: %s\nCommits since %s:\n' "$previous" "$previous"
+        git --no-pager log --oneline "$previous..$COMMIT"
+    else
+        printf 'Previous release: none\nCommits in this first release:\n'
+        git --no-pager log --oneline "$COMMIT"
+    fi
+}
+
+# Ask QUESTION on stderr and read one line from stdin. Returns 0 only for y or yes; any
+# other answer, end of input and a closed stdin included, returns 1.
+ask() {
+    local answer=""
+    printf '%s [y/N] ' "$1" >&2
+    IFS= read -r answer 2> /dev/null || true
+    # Input that is not a terminal echoes no newline after the answer.
+    [[ -t 0 ]] || printf '\n' >&2
+    [[ "$answer" == y || "$answer" == yes ]]
+}
+
+# Create the signed annotated tag TAG on COMMIT, then refuse, which deletes it, unless git
+# verify-tag exits 0 and prints the "Good" line of a key that gpg.ssh.allowedSignersFile
+# lists for the principal maintainer.
+sign_tag() {
+    local output line last="" rc=0 good=0
+    git tag -s -m "image-backup $TAG" "$TAG" "$COMMIT" || refuse "git tag -s failed; no tag was created"
+    CREATED="$(git rev-parse -q --verify "refs/tags/$TAG")" || refuse "git tag -s left no tag $TAG"
+    output="$(git verify-tag "$TAG" 2>&1)" || rc=$?
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [[ -n "$line" ]] && last="$line"
+        [[ "$line" =~ $GOOD_SIGNATURE_RE ]] && good=1
+    done <<< "$output"
+    if (( rc != 0 || good == 0 )); then
+        printf '%s\n' "$output" >&2
+        refuse "the signature on $TAG does not verify for the principal maintainer with gpg.ssh.allowedSignersFile ($last); the tag is deleted"
+    fi
+    CREATED=""
+}
+
+# Push TAG to origin. On failure mark the local tag for deletion and refuse.
+push_tag() {
+    if ! git push origin "refs/tags/$TAG"; then
+        CREATED="$(git rev-parse -q --verify "refs/tags/$TAG")"
+        refuse "git push origin refs/tags/$TAG failed; the local tag is deleted, so run release-tag again"
+    fi
+}
+
+# Print $1 as a heading, then the steps that follow the push of TAG.
+print_next_steps() {
+    printf '%s\n' "$1"
+    printf '  1. The release workflow checks %s, runs the tests at it and creates a draft release.\n' "$TAG"
+    printf '  2. Review the draft under Releases on GitHub, then publish it.\n'
+    printf '  3. Publishing starts the audit run of the release workflow, which must pass.\n'
+}
+
+# =======================================================
+#                      MAIN LOGIC
+# =======================================================
+
+# Check everything, show the release and ask before signing and before pushing. Declining
+# the signature stops with nothing created; declining the push keeps the verified local tag.
+main() {
+    parse_args "$@"
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    check_terminal
+    check_repository
+    check_signing_config
+    fetch_origin
+    check_tags
+    find_release_commit
+    check_release_meta
+    show_release
+    ask "Sign $TAG on $COMMIT?" || refuse "stopped; nothing was created"
+    sign_tag
+    if ask "Push $TAG to origin?"; then
+        push_tag
+        print_next_steps "Pushed $TAG. Next steps:"
+    else
+        printf 'The signed tag %s stays in this clone only.\n' "$TAG"
+        printf '  Push it:   git push origin refs/tags/%s\n' "$TAG"
+        printf '  Delete it: git tag -d %s\n' "$TAG"
+        print_next_steps "Once $TAG is pushed:"
+    fi
+}
+
+main "$@"

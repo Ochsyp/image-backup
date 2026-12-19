@@ -1,0 +1,66 @@
+id -u
+flock -n 9
+renice -n 10 -p <PID>
+ionice -c 2 -n 7 -p <PID>
+rsync --version
+e2fsck -V
+sgdisk --version
+sfdisk --version
+findmnt -n -o SOURCE -M /
+findmnt -n -o SOURCE -M /boot/firmware
+lsblk -no PKNAME /dev/nvme0n1p2
+lsblk -no PKNAME /dev/nvme0n1p1
+blkid /dev/nvme0n1p2 -s TYPE -o value
+blkid /dev/nvme0n1 -s PTTYPE -o value
+blkid /dev/nvme0n1p1 -s PARTUUID -o value
+blkid /dev/nvme0n1p2 -s PARTUUID -o value
+blkid /dev/nvme0n1 -s PTUUID -o value
+sfdisk --part-uuid /dev/nvme0n1 1
+sfdisk --part-uuid /dev/nvme0n1 2
+blkid /dev/nvme0n1p1 -s LABEL -o value
+blkid /dev/nvme0n1p2 -s LABEL -o value
+findmnt -n -o SOURCE\,TARGET -T <TMP>
+stat -c %u\ %a -- <TMP>
+stat -c %u\ %a -- <ABOVE-TMP>
+sfdisk --disk-id <TMP>/pi.img
+install -d -m 0700 -o root -g root <TMP>/run
+losetup -j <TMP>/pi.img
+stat -c %h -- <TMP>/pi.img
+stat -c %u:%g:%a -- <TMP>/pi.img
+sfdisk -d <TMP>/pi.img
+stat -c %s -- <TMP>/pi.img
+partx -g -o START\,SECTORS -n 2 <TMP>/pi.img
+losetup -f --show --offset 537919488 --sizelimit 45634027520 <TMP>/pi.img
+blockdev --getsize64 /dev/loop0
+tune2fs -l /dev/loop0
+mount -o ro\,noload\,nosuid\,nodev\,noexec /dev/loop0 <TMP>/run/mnt
+rsync -aHAX --numeric-ids --one-file-system --dry-run --stats --exclude <TMP>/run/mnt --exclude /boot/firmware --exclude /dev --exclude /proc --exclude /sys --exclude /run --exclude /tmp --exclude /var/swap --exclude /mnt --exclude /media --exclude /lost+found --exclude /etc/udev/rules.d/70-persistent-net.rules --exclude <TMP>/image-backup.rsync.log --exclude=/srv/app/data.img / <TMP>/run/mnt/
+umount <TMP>/run/mnt
+mountpoint -q <TMP>/run/mnt
+df --output=used -B1 -- <ABOVE-TMP>
+losetup -d /dev/loop0
+udevadm settle --timeout=10
+losetup -j <TMP>/pi.img
+losetup -j <TMP>/pi.img
+partx -g -o START\,SECTORS -n 1 <TMP>/pi.img
+losetup -f --show --offset 1048576 --sizelimit 536870912 <TMP>/pi.img
+blockdev --getsize64 /dev/loop0
+partx -g -o START\,SECTORS -n 2 <TMP>/pi.img
+losetup -f --show --offset 537919488 --sizelimit 45634027520 <TMP>/pi.img
+blockdev --getsize64 /dev/loop1
+fsck.fat -a /dev/loop0
+mount -o nosuid\,nodev\,noexec /dev/loop1 <TMP>/run/mnt
+mount -o nosuid\,nodev\,noexec /dev/loop0 <TMP>/run/mnt/boot/firmware
+sync
+rsync -aHAX --numeric-ids --sparse --inplace --no-whole-file --one-file-system --delete-delay --stats --log-file=<TMP>/image-backup.rsync.log --exclude <TMP>/run/mnt --exclude /boot/firmware --exclude /dev --exclude /proc --exclude /sys --exclude /run --exclude /tmp --exclude /var/swap --exclude /mnt --exclude /media --exclude /lost+found --exclude /etc/udev/rules.d/70-persistent-net.rules --exclude <TMP>/image-backup.rsync.log --exclude=/srv/app/data.img / <TMP>/run/mnt/
+sleep 2
+mountpoint -q <TMP>/run/mnt/boot/firmware
+umount <TMP>/run/mnt/boot/firmware
+mountpoint -q <TMP>/run/mnt
+umount <TMP>/run/mnt
+mountpoint -q <TMP>/run/mnt
+mountpoint -q <TMP>/run/mnt/boot/firmware
+losetup -d /dev/loop0
+losetup -d /dev/loop1
+udevadm settle --timeout=10
+losetup -j <TMP>/pi.img

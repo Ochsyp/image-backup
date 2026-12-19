@@ -1,0 +1,24 @@
+id -u
+flock -n 9
+renice -n 10 -p <PID>
+ionice -c 2 -n 7 -p <PID>
+rsync --version
+e2fsck -V
+sgdisk --version
+sfdisk --version
+findmnt -n -o SOURCE -M /
+findmnt -n -o SOURCE -M /boot
+lsblk -no PKNAME /dev/nvme0n1p2
+lsblk -no PKNAME /dev/nvme0n1p1
+blkid /dev/nvme0n1p2 -s TYPE -o value
+blkid /dev/nvme0n1 -s PTTYPE -o value
+blkid /dev/nvme0n1p1 -s PARTUUID -o value
+blkid /dev/nvme0n1p2 -s PARTUUID -o value
+blkid /dev/nvme0n1 -s PTUUID -o value
+sfdisk --part-uuid /dev/nvme0n1 1
+sfdisk --part-uuid /dev/nvme0n1 2
+blkid /dev/nvme0n1p1 -s LABEL -o value
+blkid /dev/nvme0n1p2 -s LABEL -o value
+findmnt -n -o SOURCE\,TARGET -T <TMP>
+stat -c %u\ %a -- <TMP>
+stat -c %u\ %a -- <ABOVE-TMP>

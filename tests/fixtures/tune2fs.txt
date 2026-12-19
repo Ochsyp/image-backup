@@ -1,0 +1,24 @@
+tune2fs 1.47.0 (5-Feb-2023)
+Filesystem volume name:   rootfs
+Last mounted on:          /
+Filesystem UUID:          5ca1ab1e-0000-4000-8000-000000000004
+Filesystem magic number:  0xEF53
+Filesystem revision #:    1 (dynamic)
+Filesystem features:      has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
+Filesystem flags:         unsigned_directory_hash
+Default mount options:    user_xattr acl
+Filesystem state:         clean
+Errors behavior:          Continue
+Filesystem OS type:       Linux
+Inode count:              1998848
+Block count:              7995392
+Reserved block count:     399769
+Overhead clusters:        160000
+Free blocks:              95392
+Free inodes:              1098848
+First block:              0
+Block size:               4096
+Fragment size:            4096
+Group descriptor size:    64
+Blocks per group:         32768
+Inodes per group:         8192

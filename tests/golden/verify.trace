@@ -1,0 +1,53 @@
+id -u
+flock -n 9
+renice -n 10 -p <PID>
+ionice -c 2 -n 7 -p <PID>
+rsync --version
+e2fsck -V
+sgdisk --version
+sfdisk --version
+findmnt -n -o SOURCE -M /
+findmnt -n -o SOURCE -M /boot/firmware
+lsblk -no PKNAME /dev/nvme0n1p2
+lsblk -no PKNAME /dev/nvme0n1p1
+blkid /dev/nvme0n1p2 -s TYPE -o value
+blkid /dev/nvme0n1 -s PTTYPE -o value
+blkid /dev/nvme0n1p1 -s PARTUUID -o value
+blkid /dev/nvme0n1p2 -s PARTUUID -o value
+blkid /dev/nvme0n1 -s PTUUID -o value
+sfdisk --part-uuid /dev/nvme0n1 1
+sfdisk --part-uuid /dev/nvme0n1 2
+blkid /dev/nvme0n1p1 -s LABEL -o value
+blkid /dev/nvme0n1p2 -s LABEL -o value
+findmnt -n -o SOURCE\,TARGET -T <TMP>
+stat -c %u\ %a -- <TMP>
+stat -c %u\ %a -- <ABOVE-TMP>
+sfdisk --disk-id <TMP>/pi.img
+install -d -m 0700 -o root -g root <TMP>/run
+losetup -j <TMP>/pi.img
+sgdisk -v <TMP>/pi.img
+sfdisk --disk-id <TMP>/pi.img
+sfdisk --part-uuid <TMP>/pi.img 1
+sfdisk --part-uuid <TMP>/pi.img 2
+partx -g -o START\,SECTORS -n 1 <TMP>/pi.img
+losetup -f --show -r --offset 1048576 --sizelimit 536870912 <TMP>/pi.img
+blockdev --getsize64 /dev/loop0
+partx -g -o START\,SECTORS -n 2 <TMP>/pi.img
+losetup -f --show -r --offset 537919488 --sizelimit 45634027520 <TMP>/pi.img
+blockdev --getsize64 /dev/loop1
+e2fsck -fn -E no_optimize_extents /dev/loop1
+fsck.fat -n /dev/loop0
+mount -o ro\,noload\,nosuid\,nodev\,noexec /dev/loop1 <TMP>/run/mnt
+mount -o ro\,nosuid\,nodev\,noexec /dev/loop0 <TMP>/run/mnt/boot/firmware
+uname -r
+sleep 2
+mountpoint -q <TMP>/run/mnt/boot/firmware
+umount <TMP>/run/mnt/boot/firmware
+mountpoint -q <TMP>/run/mnt
+umount <TMP>/run/mnt
+mountpoint -q <TMP>/run/mnt
+mountpoint -q <TMP>/run/mnt/boot/firmware
+losetup -d /dev/loop0
+losetup -d /dev/loop1
+udevadm settle --timeout=10
+losetup -j <TMP>/pi.img

@@ -1,0 +1,2323 @@
+#!/bin/bash
+# -------------------------------------------------------
+# Raspberry Pi image backup
+#
+# Rsyncs the live root and boot filesystems into a sparse .img on external
+# storage that keeps its size from night to night: before the copy, a run grows
+# the image when its root filesystem has less than the reserve free (-g), and a
+# grow that was cut off finishes on the next run. Each partition is attached at
+# its own offset, so the image's partition ids never reach udev. Runs as root
+# from cron, and holds an flock on $LOCKFILE so a second copy exits instead.
+# Nothing is written until the host and the target pass every check; only -i
+# creates an image, laid out like the host's own disk. A run that is cut off
+# leaves IMAGE.inprogress, and the next one checks the root filesystem and
+# compares file contents. A read-only check of the finished image gates the
+# success line and the weekly copy, and --verify runs that check alone, without
+# a backup. Each --freeze-copy FILE, an image file an app has attached to a loop
+# device and mounted, is copied in a pass of its own while the filesystems
+# mounted from it are frozen, so its copy holds still. Once a week, a run without
+# errors also keeps the finished image as a dated generation beside it, keeping
+# the newest $KEEP (-k): it copies the image until $KEEP exist, and from then on
+# renames the oldest one to be the image.
+#
+# Exit status: 0 on success, -h or --version; 1 on a runtime failure, an image
+# that fails its read-only check included; 64 on a usage error, or -i naming an
+# image that exists; 75 when the lock is held or cannot be opened, a required
+# tool is missing, the host fails a check, the target is refused, the image
+# directory or a directory above it has an owner other than root or is writable
+# by group or others (above it, unless sticky), chown and chmod cannot make the
+# image root:root 0600, the run directory is a symlink or cannot be made, or a
+# --freeze-copy file is refused;
+# 128+n on signal n (INT 130, TERM 143, HUP 129).
+#
+# Executing the file runs main; sourcing it only sets the globals, PATH
+# included, and defines the functions. IB_LOGFILE, IB_RSYNC_LIST, IB_RUNDIR,
+# IB_BOOTSRC, IB_PROC_MOUNTS, IB_LOCKFILE, IB_TODAY and IB_FREEZE_MAX exist for tests, and so
+# does IB_TTY, which has log() write its console copy as on a terminal;
+# production never sets them.
+# -------------------------------------------------------
+
+# =======================================================
+#                    GLOBAL SETTINGS
+# =======================================================
+# The release version in X.Y.Z form; only a release changes it. tools/release-meta reads
+# this line as text rather than running the script, so it stays one plain assignment.
+VERSION="3.2.0"
+LOGFILE="${IB_LOGFILE:-/var/log/image-backup.log}"
+# The root rsync's --log-file, one line per path it changes, so the log itself gets only the
+# --stats summary. backup() empties it and makes it root's alone before each copy.
+RSYNC_LIST="${IB_RSYNC_LIST:-/var/log/image-backup.rsync.log}"
+# Root's private directory for the mount point, made 0700 before anything mounts, so no other
+# user reaches the mounted image through it. LOCKFILE stays outside, at its documented path.
+RUNDIR="${IB_RUNDIR:-/run/image-backup}"
+MNTPATH="$RUNDIR/mnt"
+PROC_MOUNTS="${IB_PROC_MOUNTS:-/proc/mounts}"
+# Locked through fd 9 for the whole run and never removed: deleting it would let a
+# second copy lock a fresh file beside the one the first copy still holds.
+LOCKFILE="${IB_LOCKFILE:-/run/image-backup.lock}"
+# Both are set once the live boot filesystem is located: the image's boot partition is
+# mounted at the same path inside $MNTPATH that it occupies on the host, so a restored
+# card finds its firmware where fstab expects it.
+BOOTSRC="${IB_BOOTSRC:-}"
+BOOTMNT=""
+ONEMB=1048576
+# The loop devices attach_part attaches, one per partition at its offset, until
+# detach_part_loops detaches them; cleanup detaches any a run leaves.
+PART_LOOPS=()
+# The read-write loop devices of the image's boot and root partitions while mntimg has them
+# attached for the backup.
+BOOT_LOOP=""
+ROOT_LOOP=""
+# A grow's checks allow this many sectors, 32 MiB, between the ends of the file, the partition
+# table, partition 2 and its filesystem, more than sfdisk's and resize2fs's own rounding; a grow
+# adds whole GiB.
+GROW_SLACK=65536
+MNTED=FALSE
+ERRCOUNT=0
+# Set once cleanup has started, so the EXIT trap tears down at most once.
+CLEANING=""
+OPTIONS=()
+# The image files --freeze-copy names. The root pass leaves them out, and copy_frozen copies each
+# one while the filesystems mounted from its loop devices are frozen.
+FREEZE_FILES=()
+# The mount points this run has frozen and not thawed yet, the file being copied, and the time
+# the freeze began, for end_freeze and cleanup.
+FROZEN=()
+FREEZE_FILE=""
+FREEZE_MARK=0
+# The seconds filesystems stayed frozen in this run, for the run summary.
+FREEZE_S=0
+# The --freeze-copy files this run copied unfrozen though they may be in use, for the run summary,
+# so a monitor can alert on a copy that may be inconsistent.
+UNFROZEN=0
+# The mount point and the path of the run freeze_holds_run found on one filesystem.
+HOLD_MNT=""
+HOLD_PATH=""
+# The watchdog that thaws the frozen filesystems after FREEZE_MAX seconds, even if this run dies,
+# and the file it creates in the run directory when it does.
+WATCHDOG_PID=""
+FREEZE_MAX="${IB_FREEZE_MAX:-600}"
+FIRED=""
+IMGFILE=""
+IMGSIZE=""
+# TRUE only with -i: the one run that may build a new image, and only where none exists.
+CREATE=FALSE
+# TRUE only with --verify: the run checks the image read-only and makes no backup.
+VERIFY=FALSE
+# The MB the image's root filesystem keeps free for the next copies: a run grows the image when
+# less is free, or less than what the copy will write plus that, to about twice that or what the
+# copy will write plus that, whichever is more (docs/image.md, Image size); -g sets it, and 0 turns
+# growing off.
+RESERVE=4096
+# The MB a grow added in this run, for the run summary.
+GROWN_MB=0
+# The MB the root copy will write into the image, as measure_need's dry run counts it; empty when
+# it was not or could not be measured.
+NEED_MB=""
+# The ERRORs of a grow that size_image refused, which leave the image as it was: they withhold the
+# success line, but the run's marker goes once the image passes its check.
+SIZE_ERRORS=0
+# TRUE when this run found IMAGE.inprogress, left by a run that was cut off; MARKER is its path.
+RECOVER=FALSE
+MARKER=""
+# FS_CLEAN is FALSE when the image's root filesystem is not marked clean; FS_CHECKED is TRUE once
+# this run has checked it with e2fsck -f -y.
+FS_CLEAN=TRUE
+FS_CHECKED=FALSE
+# The seconds of the copy and of fstrim, and the MB fstrim gave back, for the run summary.
+RSYNC_S=0
+TRIM_S=0
+TRIMMED_MB=-
+TRIMMED_BYTES=0
+# TRUE once a trim of this run worked, and once one was refused as not supported; forget_notrim
+# reads them after the run's trims.
+TRIM_WORKED=FALSE
+TRIM_REFUSED=FALSE
+# The MB free in the image's root filesystem once the rsync is done, for the run summary; '-'
+# until backup() reads it.
+FREE_MB=-
+# The MB the image this run backed up occupies on its disk and spans as a file, for the run
+# summary; '-' until measure_image reads them.
+ALLOC_MB=-
+APPARENT_MB=-
+# The number of weekly copies of the image rotate_generations keeps beside it; -k sets it, and
+# 0 has the run make and remove none.
+KEEP=3
+# The date, YYYY-MM-DD, that names and ages the weekly copies; rotate_generations reads it from
+# date when IB_TODAY leaves it empty.
+TODAY="${IB_TODAY:-}"
+
+# cron's PATH omits the sbin directories that hold losetup, partx, sgdisk, mkfs.*,
+# e2fsck, resize2fs, tune2fs and sfdisk. Each directory is appended only when it is
+# missing, not prepended, so an earlier PATH entry wins.
+for TOOL_DIR in /usr/local/sbin /usr/local/bin /usr/sbin /sbin; do
+    [[ ":$PATH:" == *":$TOOL_DIR:"* ]] || PATH="${PATH:+$PATH:}$TOOL_DIR"
+done
+
+# =======================================================
+#                    COLOR + LOGGING
+# =======================================================
+# The first line e2fsck and resize2fs print on stderr, their name and version: routine, not a warning.
+E2FS_BANNER_RE='^(e2fsck|resize2fs) [0-9.]+ [(]'
+
+# The colour a terminal shows each kind of line in; the log file gets no colour.
+COLOR_INFO=$'\e[34m'
+COLOR_OK=$'\e[32m'
+COLOR_WARN=$'\e[33m'
+COLOR_ERROR=$'\e[31m'
+COLOR_OFF=$'\e[0m'
+
+# Append one tagged line to $LOGFILE and, only when stdout is a terminal, the same line in colour
+# to stdout, the message as given and never escape-interpreted. The tag comes first because that
+# is what a log shipper parses as the level. Forks nothing once $LOGFILE exists. A missing one is
+# created 0640 for group adm; one that cannot be created or written loses the file copy only.
+log() {
+    local level=$1 color=$2 stamp
+    shift 2
+    printf -v stamp '%(%Y-%m-%d %H:%M:%S)T' -1
+    # Only a new log is touched, so an existing one keeps its owner, group and mode. The subshell
+    # confines the umask to this file; adm is the group Debian lets read the logs in /var/log.
+    if [[ ! -e "$LOGFILE" ]]; then
+        ( umask 027; : >> "$LOGFILE" ) 2>/dev/null
+        chgrp adm -- "$LOGFILE" 2>/dev/null
+    fi
+    # cron mails what a job writes to stdout, so only a person at a terminal gets this copy;
+    # IB_TTY stands in for the terminal under test.
+    if [[ -t 1 || -n "${IB_TTY:-}" ]]; then
+        printf '%s%-7s%s [%s] %s\n' "$color" "[$level]" "$COLOR_OFF" "$stamp" "$*"
+    fi
+    printf '%-7s [%s] %s\n' "[$level]" "$stamp" "$*" >> "$LOGFILE"
+}
+
+# success() differs from info() only in colour: both tag the line INFO, so
+# nothing downstream can distinguish them. error() is the only one that produces
+# the [ERROR] tag an error-count alert would match, so warn() never raises an alert.
+# error() also bumps $ERRCOUNT, which suppresses the final success line: a run
+# that logged an error has not produced a restorable image even if it reaches
+# the end, and an alert on a missing success line must see that rather than a green run.
+info() { log INFO "$COLOR_INFO" "$*"; }
+success() { log INFO "$COLOR_OK" "$*"; }
+warn() { log WARN "$COLOR_WARN" "$*"; }
+error() {
+    (( ERRCOUNT += 1 ))
+    log ERROR "$COLOR_ERROR" "$*"
+}
+
+# =======================================================
+#                COMMAND OUTPUT CAPTURE
+# =======================================================
+
+# Run the command "$@" and log each line it prints as "[$1] line": its stdout through info(), its
+# stderr through warn(), so that an error never passes for one more line of a summary. Stderr is
+# kept in a temp file and logged once the command has ended, as one block. Returns the command's
+# status. Lines matching $ROUTINE_STDERR, which a caller may set local, and the version banner
+# e2fsck and resize2fs print on stderr are routine and go through info() as well.
+run_logged() {
+    local tag=$1 capture status
+    shift
+    capture="$(mktemp)" || err_exit "Cannot create a temp file to capture $tag stderr"
+    "$@" 2> "$capture" | log_lines "$tag" stdout
+    status=${PIPESTATUS[0]}
+    log_lines "$tag" stderr < "$capture"
+    rm -f "$capture"
+    return "$status"
+}
+
+# Log each line on stdin that holds more than blanks as "[$1] line", tabs made spaces and other
+# control characters (sgdisk rings the bell) left out. $2 says which stream the lines came from.
+log_lines() {
+    local tag=$1 stream=$2 text
+    while IFS= read -r text; do
+        text=${text//$'\t'/ }
+        text=${text//[[:cntrl:]]/}
+        [[ $text == *[![:space:]]* ]] || continue
+        if [[ $stream == stdout || $text =~ $E2FS_BANNER_RE ]] \
+            || [[ -n ${ROUTINE_STDERR:-} && $text =~ $ROUTINE_STDERR ]]; then
+            info "[$tag] $text"
+        else
+            warn "[$tag] $text"
+        fi
+    done
+}
+
+# Check the filesystem on device $1 with e2fsck -f -y. Its status is a bit mask: 1 (errors
+# corrected) and 2 (reboot advised) are routine for a loop image about to be unmounted and give a
+# WARN at most; 4 and above (errors left, or the check failed) log an ERROR and are returned.
+run_e2fsck() {
+    local status=0
+    run_logged E2FSCK e2fsck -f -y "$1" || status=$?
+    if (( status >= 4 )); then
+        error "e2fsck on $1 returned $status (errors left uncorrected, or an operational failure)."
+        return "$status"
+    fi
+    (( status == 0 )) || warn "e2fsck corrected filesystem errors on $1 (status $status); continuing."
+    return 0
+}
+
+# Assert that $2, the value named $1, is a positive integer, aborting the run through err_exit if
+# not. Guards the values that sizes and grows are worked out from: most are sed captures, and an
+# unmatched pattern gives an empty string that bash evaluates as 0.
+require_number() {
+    local label=$1 number=$2
+    [[ $number =~ ^[0-9]+$ ]] || err_exit "Refusing to change the image: the $label is '$number', expected a number"
+    (( number > 0 )) || err_exit "Refusing to change the image: the $label is 0"
+}
+
+# =======================================================
+#                SIGNAL / ERROR HANDLING
+# =======================================================
+# error() and err_exit work only in the main shell: inside $(...), a pipeline or a
+# ( ) subshell, the ERRCOUNT bump and the exit stay in the subshell and the run goes on.
+
+# Log $1 at error level and exit with status $2, default 1. Never returns. Tears
+# nothing down itself: once main has set the EXIT trap, cleanup unmounts and detaches.
+err_exit() {
+    error "$1"
+    exit "${2:-1}"
+}
+
+# Trap handler for signal $1 (INT, TERM or HUP) numbered $2: log which one arrived,
+# then exit 128+$2, the status a shell reports for that signal. Never returns. The
+# message is the only record of which signal it was, and a TERM is usually the host
+# shutting down mid-run rather than a backup fault.
+on_signal() {
+    case "$1" in
+        INT)  error "Backup aborted: received SIGINT (interrupted)." ;;
+        TERM) error "Backup aborted: received SIGTERM (killed externally -- host shutdown, reboot or an operator stop)." ;;
+        HUP)  error "Backup aborted: received SIGHUP (hangup -- the session that started the run went away)." ;;
+    esac
+    exit $((128 + $2))
+}
+
+# EXIT trap: unmount the image and detach its loop devices, the read-only ones of verify_image
+# included, if the run left any, then log a non-zero exit status that no ERROR line explains. Runs
+# once and ignores INT, TERM and HUP from its first command on. Never exits and never changes the
+# exit status; with nothing mounted or attached and a clean exit it logs nothing and runs no
+# command, so the success line of a good run stays the last line of the log.
+cleanup() {
+    local rc=$?
+    # A handler run from here would exit inside the trap and leave the image mounted.
+    trap '' INT TERM HUP
+    [[ -n "$CLEANING" ]] && return 0
+    CLEANING=1
+    # First, so an app waiting on a frozen filesystem goes on even if the teardown fails.
+    if [[ -n "$WATCHDOG_PID" ]] || (( ${#FROZEN[@]} )); then
+        end_freeze
+    fi
+    umount_safe || error "Teardown at exit left the image mounted at $MNTPATH"
+    detach_part_loops || error "Teardown at exit left loop device(s) ${PART_LOOPS[*]} attached to $IMGFILE"
+    if (( rc != 0 && ERRCOUNT == 0 )); then
+        error "image-backup exited with status $rc"
+    fi
+}
+
+# =======================================================
+#                LOOP DEVICE MANAGEMENT
+# =======================================================
+
+# Print the loop devices backed by file $1, space-separated, from `losetup -j`; prints
+# nothing when there are none. Returns losetup's own status.
+loop_devices() {
+    local out line rc devs=""
+    out="$(losetup -j "$1" 2>/dev/null)"
+    rc=$?
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && devs+="${devs:+ }${line%%:*}"
+    done <<< "$out"
+    printf '%s' "$devs"
+    return "$rc"
+}
+
+# err_exit unless no loop device is attached to $IMGFILE; a no-op while the file does
+# not exist. Guards every truncate and attach: a device attached already keeps the old
+# size and partition map after the file changes, and a second attach would expose the
+# image's PARTUUIDs twice.
+assert_image_detached() {
+    local held
+    [[ -e "$IMGFILE" ]] || return 0
+    held="$(loop_devices "$IMGFILE")" || err_exit "Cannot list the loop devices backed by $IMGFILE"
+    [[ -z "$held" ]] || err_exit "Loop device(s) $held still attached to $IMGFILE; refusing to attach or resize it"
+}
+
+# Poll `losetup -j $IMGFILE` for up to 5 s and print the loop devices still listed, or
+# nothing as soon as none is. A detach completes asynchronously: udev may hold a device open
+# for a moment after it appears, so a device still listed immediately after the call is
+# normal. Only one that outlives the grace period counts.
+lingering_loops() {
+    local tries held=""
+    for (( tries = 25; tries > 0; tries-- )); do
+        held="$(loop_devices "$IMGFILE")"
+        [[ -n "$held" ]] || break
+        sleep 0.2
+    done
+    printf '%s' "$held"
+}
+
+# Wait up to 10 s for udev to finish the events a loop change queued. Its status and output are
+# of no use to the run, which checks what it needs itself.
+settle_udev() {
+    udevadm settle --timeout=10 > /dev/null 2>&1
+}
+
+# Create the mount point $MNTPATH; err_exits when it cannot.
+make_mount_point() {
+    if ! mkdir -p "$MNTPATH"; then
+        err_exit "Failed to create mount point $MNTPATH"
+    fi
+}
+
+# Read the start and the length of partition $1 of $IMGFILE, in 512-byte sectors, from its
+# partition table into PART_START and PART_SECTORS. Returns 1 with an ERROR naming the partition
+# unless partx gives both as positive integers.
+part_geometry() {
+    local n="$1" start="" sectors=""
+    read -r start sectors < <(partx -g -o START,SECTORS -n "$n" "$IMGFILE")
+    # The digit limit keeps the byte counts attach_part works out inside bash's integer range.
+    if [[ ! "$start" =~ ^[1-9][0-9]{0,15}$ || ! "$sectors" =~ ^[1-9][0-9]{0,15}$ ]]; then
+        error "Cannot read the start and size of partition $n of $IMGFILE: partx gave '$start' and '$sectors'"
+        return 1
+    fi
+    PART_START="$start"
+    PART_SECTORS="$sectors"
+}
+
+# Attach partition $1 of $IMGFILE to a free loop device at the offset and the size part_geometry
+# reads, read-only unless $2 is rw, and set PART_DEV to it. No partition scan runs, so no pN node or
+# PARTUUID of the image reaches udev. The device joins PART_LOOPS in the statement that attaches it,
+# so cleanup detaches it should the run end early, by a signal during the attach too. Returns 1
+# with an ERROR and PART_DEV empty when the attach fails or the device is not the partition's size,
+# as when the file ends inside the partition.
+attach_part() {
+    local n="$1" how="read-only" dev size bytes rc count="${#PART_LOOPS[@]}"
+    local -a flags=(-r)
+    if [[ "${2:-}" == rw ]]; then
+        how="read-write"
+        flags=()
+    fi
+    PART_DEV=""
+    part_geometry "$n" || return 1
+    bytes=$((PART_SECTORS * 512))
+    # Unquoted, so a failed attach, which prints nothing, adds no entry; the name of a loop device
+    # holds no blank or glob character.
+    # shellcheck disable=SC2207
+    PART_LOOPS+=($(losetup -f --show "${flags[@]}" --offset $((PART_START * 512)) --sizelimit "$bytes" "$IMGFILE"))
+    rc=$?
+    if (( rc != 0 || ${#PART_LOOPS[@]} != count + 1 )); then
+        error "Could not attach partition $n of $IMGFILE $how to a loop device"
+        return 1
+    fi
+    dev="${PART_LOOPS[-1]}"
+    info "Created $how loop device $dev for partition $n"
+    size="$(blockdev --getsize64 "$dev")"
+    if [[ "$size" != "$bytes" ]]; then
+        error "Loop device $dev for partition $n of $IMGFILE has size '$size', not the partition's $bytes bytes"
+        return 1
+    fi
+    PART_DEV="$dev"
+}
+
+# Detach every device in PART_LOOPS, keeping in it only those still listed once the grace period
+# of lingering_loops is over. Returns 0 at once, running nothing, when PART_LOOPS is empty, and
+# 1 with an ERROR for each device still attached, as one that is still mounted stays: `losetup -d`
+# on a device in use sets autoclear and still exits 0.
+detach_part_loops() {
+    local dev held
+    local -a kept=()
+    (( ${#PART_LOOPS[@]} )) || return 0
+    for dev in "${PART_LOOPS[@]}"; do
+        losetup -d "$dev" 2>/dev/null
+    done
+    settle_udev
+    held=" $(lingering_loops) "
+    for dev in "${PART_LOOPS[@]}"; do
+        if [[ "$held" == *" $dev "* ]]; then
+            error "Loop device $dev still attached to $IMGFILE after detaching it"
+            kept+=("$dev")
+        else
+            info "Loop device $dev removed"
+        fi
+    done
+    PART_LOOPS=("${kept[@]}")
+    (( ${#kept[@]} == 0 ))
+}
+
+# =======================================================
+#                    MOUNT / UNMOUNT
+# =======================================================
+
+# Attach both partitions of the image read-write at their offsets, repair its BOOT filesystem with
+# fsck.fat -a, check its ROOT filesystem with e2fsck -f -y when the last run was cut off or the
+# filesystem is not clean and this run has not checked it yet, then mount ROOT at $MNTPATH and BOOT
+# at $BOOTMNT inside it, both nosuid,nodev,noexec, setting MNTED, BOOT_LOOP and ROOT_LOOP. The caller must hold no loop
+# device of the image; err_exits if an attach, the checks or either mount fails.
+mntimg() {
+    local rc
+    assert_image_detached
+    attach_part 1 rw || err_exit "Could not attach partition 1 of $IMGFILE for the backup"
+    BOOT_LOOP="$PART_DEV"
+    attach_part 2 rw || err_exit "Could not attach partition 2 of $IMGFILE for the backup"
+    ROOT_LOOP="$PART_DEV"
+
+    # Repaired before the read-write mount: Linux never clears a dirty bit it finds at mount, and
+    # the fsck.fat -n of verify_image fails on one. Status 1 also follows a fatal error, which that
+    # check then reports.
+    run_logged FSCK-FAT fsck.fat -a "$BOOT_LOOP"
+    rc=$?
+    if (( rc == 1 )); then
+        warn "fsck.fat -a on partition 1 of $IMGFILE returned 1 (errors found and corrected, or a fatal error)"
+    elif (( rc != 0 )); then
+        err_exit "fsck.fat -a on partition 1 of $IMGFILE failed (exit $rc)"
+    fi
+
+    # A copy that was cut off can leave a filesystem that only a full check makes safe to write to.
+    if [[ "$FS_CHECKED" != TRUE && ( "$RECOVER" == TRUE || "$FS_CLEAN" != TRUE ) ]]; then
+        run_e2fsck "$ROOT_LOOP" || err_exit "Filesystem check of partition 2 of $IMGFILE failed before the backup"
+        FS_CHECKED=TRUE
+    fi
+
+    make_mount_point
+
+    # ROOT first, and MNTED set the moment it succeeds. $BOOTMNT sits inside $MNTPATH, so
+    # mounting BOOT first leaves it hidden beneath the ROOT mount: rsync writes past it
+    # into the root filesystem, the boot partition stays empty, and umount cannot reach it.
+    # The image holds the host's setuid programs and device nodes; the options keep them inert.
+    mount -o nosuid,nodev,noexec "$ROOT_LOOP" "$MNTPATH" || err_exit "Failed to mount ROOT partition"
+    MNTED=TRUE
+    info "Mounted ROOT at $MNTPATH"
+
+    # A directory of the restored system, so 0755 as on any host rather than the umask's 0700.
+    # -m reaches only the last component; a parent that -p makes is /boot, which the root
+    # rsync then gives the host's mode.
+    # shellcheck disable=SC2174
+    mkdir -p -m 0755 "$BOOTMNT" || err_exit "Failed to create mount point $BOOTMNT"
+    mount -o nosuid,nodev,noexec "$BOOT_LOOP" "$BOOTMNT" || err_exit "Failed to mount BOOT partition"
+    info "Mounted BOOT at $BOOTMNT"
+}
+
+# Unmount both partitions and delete the mount points, clearing MNTED. Returns 0 at once, running
+# nothing, unless MNTED is TRUE, so cleanup can call it again at exit. Returns 1 if either path is
+# still a mount point afterwards, with MNTED and the mount points left as they are. The loop
+# devices stay attached: every caller runs detach_part_loops next.
+umount_safe() {
+    local pair name point
+    [[ "$MNTED" == TRUE ]] || return 0
+    sleep 2
+    # BOOT first: it is mounted inside ROOT, which cannot go while BOOT is there.
+    for pair in "BOOT:$BOOTMNT" "ROOT:$MNTPATH"; do
+        name=${pair%%:*}
+        point=${pair#*:}
+        mountpoint -q "$point" || continue
+        if umount "$point"; then
+            info "Unmounted $name"
+        else
+            error "Could not unmount $name at $point"
+        fi
+    done
+    # Checked again, not assumed: rm -rf through a mount that stayed would delete the backup
+    # just written, not an empty folder. Returned, not err_exit'd, as cleanup calls this at exit.
+    for point in "$MNTPATH" "$BOOTMNT"; do
+        if mountpoint -q "$point"; then
+            error "Still mounted at $MNTPATH; leaving the mount points rather than deleting through them"
+            return 1
+        fi
+    done
+    MNTED=FALSE
+    rm -rf -- "$MNTPATH"
+    info "Unmounted image and cleaned mount points"
+    return 0
+}
+
+# Release mounts and loop devices left behind by a run that died between mntimg and
+# umount_safe, or inside verify_image, so this run starts from a clean slate. Requires $IMGFILE
+# to be set; a no-op, and silent, when nothing is stale. Returns 1 when a mount under $MNTPATH
+# survives the re-check or a loop device of $IMGFILE outlives the grace period of lingering_loops,
+# and leaves the caller to stop the run.
+release_stale_mounts() {
+    local pass point device left rc=0 found=0
+    local -a mounted
+
+    # Deepest first, and up to four passes: a mount stacked on another path only shows the one
+    # beneath it once it is gone.
+    for (( pass = 0; pass < 4; pass++ )); do
+        mapfile -t mounted < <(awk -v p="$MNTPATH" '$2 == p || index($2, p "/") == 1 {print $2}' "$PROC_MOUNTS" | sort -r)
+        (( ${#mounted[@]} > 0 )) || break
+        found=1
+        for point in "${mounted[@]}"; do
+            warn "Releasing stale mount at $point left by an earlier run"
+            umount "$point" || error "Could not release stale mount at $point"
+        done
+    done
+
+    # Only the loop devices of $IMGFILE: the host may attach other files, and detaching those
+    # would take their services down. A stale one keeps the image's PARTUUIDs visible, so the
+    # host's own boot partition, which fstab names by PARTUUID, could be shadowed by the copy.
+    for device in $(loop_devices "$IMGFILE"); do
+        found=1
+        warn "Detaching stale loop device $device backed by $IMGFILE"
+        losetup -d "$device" 2>/dev/null || error "Could not detach stale loop device $device"
+    done
+    (( found )) || return 0
+
+    # Checked again, as in umount_safe, before rm -rf.
+    settle_udev
+    if awk -v p="$MNTPATH" '$2 == p || index($2, p "/") == 1 {f=1} END {exit !f}' "$PROC_MOUNTS"; then
+        error "Mounts remain under $MNTPATH; leaving the directory rather than deleting through them"
+        rc=1
+    else
+        rm -rf -- "$MNTPATH"
+    fi
+    left="$(lingering_loops)"
+    if [[ -n "$left" ]]; then
+        error "Stale loop device(s) $left still attached to $IMGFILE after detach"
+        rc=1
+    fi
+    return "$rc"
+}
+
+# =======================================================
+#                INITIAL IMAGE CREATION
+# =======================================================
+
+# Set HOST_TABLE to an sfdisk script that lays out a disk like the host's $ROOT_DEV: its label,
+# disk id, first usable sector and table size, partition 1 as it is, and partition 2 at the same
+# start with no size, so that it fills the disk. Sets HOST_P1_START and HOST_P2_START. Partitions
+# are told apart by their PARTUUIDs, and any other partition is left out. err_exits when sfdisk
+# cannot read the host's table or it lacks either partition.
+host_table() {
+    local dump line spec uuid p1="" p2="" re='start= *([0-9]+)'
+    dump="$(sfdisk -d "$ROOT_DEV")" || err_exit "sfdisk cannot read the partition table of $ROOT_DEV"
+    HOST_TABLE=""
+    while IFS= read -r line; do
+        case "$line" in
+            label:*|label-id:*|unit:*|first-lba:*|sector-size:*|table-length:*)
+                HOST_TABLE+="$line"$'\n' ;;
+            *' : '*)
+                spec="${line#* : }"
+                [[ "$spec" =~ uuid=([0-9A-Fa-f-]+) ]] || continue
+                uuid="${BASH_REMATCH[1],,}"
+                if [[ "$uuid" == "${PARTUUID_B,,}" ]]; then
+                    p1="$spec"
+                elif [[ "$uuid" == "${PARTUUID_R,,}" ]]; then
+                    # sfdisk gives a partition without a size all the room up to the last usable sector.
+                    [[ "$spec" =~ ^(.*)size=\ *[0-9]+,\ *(.*)$ ]] && spec="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+                    p2="$spec"
+                fi ;;
+        esac
+    done <<< "$dump"
+    [[ -n "$p1" && -n "$p2" ]] \
+        || err_exit "The partition table of $ROOT_DEV lacks the boot partition $PARTUUID_B or the root partition $PARTUUID_R"
+    [[ "$p1" =~ $re ]] && HOST_P1_START="${BASH_REMATCH[1]}"
+    [[ "$p2" =~ $re ]] && HOST_P2_START="${BASH_REMATCH[1]}"
+    require_number "start sector of the host's partition 1" "${HOST_P1_START:-}"
+    require_number "start sector of the host's partition 2" "${HOST_P2_START:-}"
+    HOST_TABLE+="$p1"$'\n'"$p2"$'\n'
+}
+
+# Set COPY_MB to the MB the root copy will write: the size of every file an rsync dry run with the
+# backup's own filters would copy, but no more than the space / takes, which df counts. rsync counts
+# a sparse file at its full length, though the copy keeps its holes, so one large sparse file would
+# otherwise size the image far beyond what it holds. err_exits, with rsync's last line, when the dry
+# run fails or prints no total.
+copy_size() {
+    local out total rc used
+    local -a FILTERS=()
+    root_filters
+    info "Measuring what the root copy will hold"
+    out="$(rsync -aHAX --one-file-system --dry-run --stats "${FILTERS[@]}" / "$MNTPATH/" 2>&1)"
+    rc=$?
+    # 24 is files that vanished during the scan, normal on a live system.
+    (( rc == 0 || rc == 24 )) || err_exit "rsync could not measure the root copy (exit $rc)${out:+: ${out##*$'\n'}}"
+    total="$(sed -n 's/^Total file size: \([0-9,]*\) bytes.*/\1/p' <<< "$out")"
+    total="${total//,/}"
+    [[ "$total" =~ ^[0-9]{1,15}$ ]] || err_exit "rsync printed no total size for the root copy"
+    used="$(last_line_of df --output=used -B1 -- /)"
+    used="${used// /}"
+    [[ "$used" =~ ^[0-9]{1,15}$ ]] || err_exit "df cannot tell how much space / takes"
+    if (( used < total )); then
+        info "The files to copy span $(( total / ONEMB )) MB, more than the $(( used / ONEMB )) MB / takes, as sparse files do; sizing from what / takes"
+        total="$used"
+    fi
+    COPY_MB=$(( (total + ONEMB - 1) / ONEMB ))
+}
+
+# Build a fresh sparse image for $IMGFILE laid out like the host's own disk: the host's partition
+# table replayed through host_table, with partition 2 as large as -i's SIZE_MB, or else as what the
+# copy will hold plus a tenth for the filesystem's own metadata plus twice the reserve. Then a FAT32
+# boot and an ext4 root filesystem with the host's labels, each made on a read-write offset loop.
+# Called only with -i, once preflight_target has proven $IMGFILE absent. Builds at $IMGFILE.partial
+# and renames it into place as the last write, so a failed creation leaves only the .partial.
+# Leaves no loop device attached and nothing mounted.
+create_initial_image() {
+    local final="$IMGFILE" root_mb sectors disk_bytes max_mb
+    info "Creating initial image $final"
+    host_table
+
+    if [[ -n "$IMGSIZE" ]]; then
+        root_mb="$IMGSIZE"
+    else
+        copy_size
+        root_mb=$(( COPY_MB + COPY_MB / 10 + 2 * RESERVE ))
+    fi
+    # The image must fit the host's own disk to be restored to it: partition 2 may reach as far as
+    # leaves the backup table's 33 sectors inside the disk's last whole MiB.
+    disk_bytes="$(blockdev --getsize64 "$ROOT_DEV")"
+    require_number "size of the host's disk $ROOT_DEV" "$disk_bytes"
+    max_mb=$(( disk_bytes / ONEMB ))
+    max_mb=$(( (max_mb * 2048 - 33 - HOST_P2_START) / 2048 ))
+    if (( root_mb > max_mb )); then
+        if [[ -n "$IMGSIZE" ]]; then
+            warn "A root partition of $root_mb MB would make the image larger than the host's disk $ROOT_DEV ($disk_bytes bytes), which it could then not be restored to; making it $max_mb MB"
+        elif (( COPY_MB + COPY_MB / 10 >= max_mb )); then
+            err_exit "What the root copy will hold, $COPY_MB MB and a tenth more, does not fit the largest root partition the host's disk $ROOT_DEV allows, $max_mb MB; exclude more with -o"
+        else
+            warn "A root partition of $root_mb MB, the copy's $COPY_MB MB, a tenth more and twice the reserve, would make the image larger than the host's disk $ROOT_DEV ($disk_bytes bytes); making it $max_mb MB, which leaves $(( max_mb - COPY_MB - COPY_MB / 10 )) MB for the reserve"
+        fi
+        root_mb="$max_mb"
+    fi
+    # Partition 2 from its start, then the backup table's 33 sectors, rounded up to a whole MiB.
+    sectors=$(( HOST_P2_START + root_mb * 2048 + 33 ))
+    sectors=$(( (sectors + 2047) / 2048 * 2048 ))
+    info "Root partition of the new image: $root_mb MB"
+
+    # IMGFILE names the .partial until the rename, so attach_part, detach_part_loops and cleanup all
+    # act on the file actually attached. A loop device still holding a .partial from an earlier run
+    # stops the run here; otherwise that leftover is replaced.
+    IMGFILE="$final.partial"
+    assert_image_detached
+    rm -f -- "$IMGFILE" || err_exit "Could not remove the stale $IMGFILE"
+    truncate -s $(( sectors * 512 )) "$IMGFILE" || err_exit "Failed to create empty image file"
+    # The umask makes it 0600, but it takes the group of a setgid directory, and a filesystem
+    # that keeps no Unix owners or modes stops the run here, before anything is written into it.
+    make_root_only "$IMGFILE"
+
+    # The host's disk id goes on now, because preflight_target accepts an existing image on later
+    # runs only when its disk id matches.
+    info "Creating partitions"
+    run_logged SFDISK sfdisk --quiet --no-reread --no-tell-kernel --wipe never --wipe-partitions never \
+        "$IMGFILE" <<< "$HOST_TABLE" || err_exit "sfdisk could not write the partition table of $IMGFILE"
+
+    # Labels are forced here and reasserted after each backup. -h records partition 1's start in
+    # the FAT boot sector, as mkfs.vfat does on a partition node of its own.
+    attach_part 1 rw || err_exit "Could not attach partition 1 of $IMGFILE to make its filesystem"
+    mkfs.vfat -F32 -h "$HOST_P1_START" -n "$BOOT_LABEL" "$PART_DEV" &>/dev/null || err_exit "Failed to create BOOT filesystem"
+    attach_part 2 rw || err_exit "Could not attach partition 2 of $IMGFILE to make its filesystem"
+    mkfs.ext4 -L "$ROOT_LABEL" "$PART_DEV" &>/dev/null || err_exit "Failed to create ROOT filesystem"
+    detach_part_loops || err_exit "Could not detach the loop devices after creating the image"
+
+    # -T keeps mv from moving the .partial into $final should a directory appear there.
+    mv -T -- "$IMGFILE" "$final" || err_exit "Could not rename $IMGFILE to $final"
+    IMGFILE="$final"
+
+    info "Initial image created successfully"
+}
+
+# =======================================================
+#                IMAGE GEOMETRY AND GROW
+# =======================================================
+# The image keeps its size from run to run. A grow makes the file larger with truncate, moves the
+# backup partition table to the new end and extends partition 2 with one sfdisk -N 2, then checks
+# the root filesystem with e2fsck and grows it with resize2fs. Each step can run again, and a run
+# that finds the file larger than its table, or the filesystem smaller than its partition, finishes
+# the grow an earlier run was cut off in. Nothing ever makes the image smaller.
+
+# Read the image's partition table with sfdisk -d into TABLE, and from it the last usable sector
+# into LAST_LBA, the name sfdisk gives partition 2 into P2_NAME, its size and last sector
+# into P2_SECTORS and P2_END, and the file's size in sectors into FILE_SECTORS. err_exits
+# when a value is missing or the file ends before its table, which no grow leaves.
+read_geometry() {
+    local line bytes start="" size="" re='start= *([0-9]+), size= *([0-9]+),'
+    P2_NAME="$IMGFILE"
+    [[ "${P2_NAME: -1}" =~ [0-9] ]] && P2_NAME+='p'
+    P2_NAME+='2'
+    TABLE="$(sfdisk -d "$IMGFILE" 2>/dev/null)" || err_exit "sfdisk cannot read the partition table of $IMGFILE"
+    LAST_LBA="$(sed -n 's/^last-lba: *\([0-9]*\)$/\1/p' <<< "$TABLE")"
+    while IFS= read -r line; do
+        if [[ "$line" == "$P2_NAME :"* && "$line" =~ $re ]]; then
+            start="${BASH_REMATCH[1]}"
+            size="${BASH_REMATCH[2]}"
+        fi
+    done <<< "$TABLE"
+    bytes="$(stat -c %s -- "$IMGFILE")"
+    require_number "last usable sector of $IMGFILE" "$LAST_LBA"
+    require_number "start sector of partition 2 of $IMGFILE" "$start"
+    require_number "size of partition 2 of $IMGFILE" "$size"
+    require_number "size of $IMGFILE" "$bytes"
+    P2_SECTORS="$size"
+    P2_END=$(( start + size - 1 ))
+    FILE_SECTORS=$(( bytes / 512 ))
+    (( bytes % 512 == 0 && FILE_SECTORS >= LAST_LBA + 34 )) \
+        || err_exit "$IMGFILE is $bytes bytes, which ends before its partition table does (last usable sector $LAST_LBA); refusing to change it; check it with sfdisk -d"
+}
+
+# Print TABLE as read_geometry left it without the line for the last usable sector and without the
+# size of partition 2: what a grow must leave as it is. Logs nothing and never exits, so it is safe
+# inside $(...).
+table_signature() {
+    local line
+    while IFS= read -r line; do
+        [[ "$line" == last-lba:* ]] && continue
+        if [[ "$line" == "$P2_NAME :"* && "$line" =~ ^(.*start=\ *[0-9]+,\ *)size=\ *[0-9]+,\ *(.*)$ ]]; then
+            line="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+        fi
+        printf '%s\n' "$line"
+    done <<< "$TABLE"
+}
+
+# Succeed when the file is larger than its partition table reaches, or partition 2 ends before
+# the last usable sector, each by more than GROW_SLACK sectors: what a cut grow leaves.
+table_short() {
+    (( FILE_SECTORS > LAST_LBA + GROW_SLACK || P2_END + GROW_SLACK < LAST_LBA ))
+}
+
+# Move the backup partition table to the end of the file and extend partition 2 up to it with one
+# sfdisk -N 2, then read the table again. err_exits, before any filesystem is touched, unless
+# only the last usable sector and partition 2's size changed, partition 2 reaches the end and
+# sgdisk -v finds no problem.
+finish_table() {
+    local before out
+    # sfdisk reports the two things this step is about to fix on a file that has just grown. They
+    # come with every grow, so they go to INFO; any other stderr from sfdisk stays a WARN.
+    local ROUTINE_STDERR='^(GPT PMBR size mismatch \([0-9]+ != [0-9]+\) will be corrected by write\.|The backup GPT table is not on the end of the device\. This problem will be corrected by write\.)$'
+    before="$(table_signature)"
+    assert_image_detached
+    run_logged SFDISK sfdisk --quiet --no-reread --no-tell-kernel --wipe never --wipe-partitions never \
+        -N 2 "$IMGFILE" <<< ',+' || err_exit "sfdisk could not extend partition 2 of $IMGFILE"
+    read_geometry
+    [[ "$(table_signature)" == "$before" ]] \
+        || err_exit "The partition table of $IMGFILE changed in more than partition 2's size and the last usable sector; refusing to grow its filesystem; check it with sfdisk -d"
+    ! table_short || err_exit "Partition 2 of $IMGFILE still ends at sector $P2_END, short of the file's end, after sfdisk -N 2"
+    # sgdisk -v exits 0 whatever it finds, so its report decides.
+    out="$(sgdisk -v "$IMGFILE" 2>&1)"
+    [[ "$out" == *"No problems found"* ]] \
+        || err_exit "sgdisk -v finds problems in the grown partition table of $IMGFILE; check it with sgdisk -v"
+    info "Partition 2 of $IMGFILE now ends at sector $P2_END"
+}
+
+# Read the ext4 filesystem on device $1 with tune2fs -l: its size in bytes into FS_BYTES, its free
+# space, root's reserved blocks included, in whole MB into FS_FREE_MB, and FS_CLEAN, TRUE unless it
+# is marked not clean or still needs its journal replayed. err_exits when a value is missing.
+fs_info() {
+    local out blocks size free state features
+    out="$(tune2fs -l "$1" 2>/dev/null)" || err_exit "tune2fs cannot read the root filesystem of $IMGFILE on $1"
+    blocks="$(sed -n 's/^Block count: *\([0-9]*\)$/\1/p' <<< "$out")"
+    size="$(sed -n 's/^Block size: *\([0-9]*\)$/\1/p' <<< "$out")"
+    free="$(sed -n 's/^Free blocks: *\([0-9]*\)$/\1/p' <<< "$out")"
+    state="$(sed -n 's/^Filesystem state: *//p' <<< "$out")"
+    features="$(sed -n 's/^Filesystem features: *//p' <<< "$out")"
+    require_number "block count of the root filesystem of $IMGFILE" "$blocks"
+    require_number "block size of the root filesystem of $IMGFILE" "$size"
+    [[ "$free" =~ ^[0-9]+$ ]] || err_exit "tune2fs gave no free block count for the root filesystem of $IMGFILE"
+    FS_BYTES=$(( blocks * size ))
+    FS_FREE_MB=$(( free * size / ONEMB ))
+    FS_CLEAN=TRUE
+    [[ "$state" == clean && " $features " != *" needs_recovery "* ]] || FS_CLEAN=FALSE
+}
+
+# Check the root filesystem on device $1 with e2fsck -f -y, which resize2fs requires, grow it to
+# fill its partition and read it again through fs_info. err_exits when either step fails.
+grow_fs() {
+    run_e2fsck "$1" || err_exit "Filesystem check of partition 2 of $IMGFILE failed before its grow"
+    FS_CHECKED=TRUE
+    run_logged RESIZE2FS resize2fs "$1" || err_exit "resize2fs could not grow the root filesystem of $IMGFILE"
+    fs_info "$1"
+}
+
+# Mount the image's root filesystem, attached as device $1, read-only at MNTPATH and have rsync
+# count, in a dry run with the root copy's options and excludes, the bytes of the files the copy
+# will write: new files and changed ones whole, an upper bound for a file rsync updates in place.
+# The root copy deletes the image's stale files only once all are written, so those bytes must fit
+# beside them. Without --checksum even after a cut: a file the quick check takes as unchanged has
+# its size already, and rewriting it in place needs no room. A total above what / takes, as sparse
+# files give, is cut to that. Sets NEED_MB, or leaves it empty with a WARN when the mount or the dry
+# run fails or prints no total; the run then sizes from the reserve alone. Unmounts and removes
+# the mount point before it returns; err_exits when the unmount fails.
+measure_need() {
+    local out rc=0 bytes used mark=$SECONDS
+    local -a FILTERS=()
+    NEED_MB=""
+    root_filters
+    make_mount_point
+    # MNTED before the mount, so a signal's cleanup unmounts it; noload replays no journal.
+    MNTED=TRUE
+    if ! mount -o ro,noload,nosuid,nodev,noexec "$1" "$MNTPATH"; then
+        # The empty mount point stays for mntimg to reuse; cleanup leaves it, as MNTED is FALSE.
+        MNTED=FALSE
+        warn "Could not mount partition 2 of $IMGFILE read-only to measure what the copy will write; sizing it from the reserve alone"
+        return 0
+    fi
+    out="$(rsync -aHAX --numeric-ids --one-file-system --dry-run --stats "${FILTERS[@]}" / "$MNTPATH/" 2>&1)" || rc=$?
+    umount "$MNTPATH" || err_exit "Could not unmount partition 2 of $IMGFILE after measuring the copy"
+    # Re-tested before rm -rf, as in umount_safe, so nothing deletes through a mount.
+    ! mountpoint -q "$MNTPATH" || err_exit "Partition 2 of $IMGFILE is still mounted at $MNTPATH after measuring the copy"
+    MNTED=FALSE
+    rm -rf -- "$MNTPATH"
+    bytes="$(sed -n 's/^Total transferred file size: \([0-9,]*\) bytes.*/\1/p' <<< "$out")"
+    bytes="${bytes//,/}"
+    # 24 is files that vanished during the scan, normal on a live system.
+    if (( rc != 0 && rc != 24 )) || [[ ! "$bytes" =~ ^[0-9]{1,15}$ ]]; then
+        warn "Could not measure what the copy will write into $IMGFILE (rsync exit $rc); sizing it from the reserve alone"
+        return 0
+    fi
+    used="$(last_line_of df --output=used -B1 -- /)"
+    used="${used// /}"
+    if [[ "$used" =~ ^[0-9]{1,15}$ ]] && (( used < bytes )); then
+        bytes="$used"
+    fi
+    NEED_MB=$(( (bytes + ONEMB - 1) / ONEMB ))
+    info "The copy will write up to $NEED_MB MB into $IMGFILE (measured in $(( SECONDS - mark )) s)"
+}
+
+# Make the image ready for the copy: finish a grow an earlier run was cut off in, then, with RESERVE
+# above 0, measure what the copy will write (measure_need; not for an image -i has just sized from
+# the copy) and grow the image when its root filesystem has less than RESERVE MB free, or less
+# than that plus RESERVE, until twice RESERVE or what the copy will write plus RESERVE is free,
+# whichever is more, rounded up to a whole GiB. A grow that would make the image larger than the
+# host's own disk, or add more than the backup disk has free, is refused with an ERROR before the
+# copy, counted in SIZE_ERRORS, and the copy goes ahead in the room there is. Sets GROWN_MB,
+# NEED_MB, FS_CLEAN and FS_CHECKED, and leaves nothing attached or mounted. err_exits when a step
+# fails.
+size_image() {
+    local add_mb disk_bytes new_bytes target_free short dir="${IMGFILE%/*}" for_copy=0
+    local target=$(( 2 * RESERVE ))
+    info "Checking the size of $IMGFILE"
+    read_geometry
+    if table_short; then
+        warn "Partition 2 of $IMGFILE ends at sector $P2_END, short of the file's end at sector $FILE_SECTORS; finishing a grow an earlier run was cut off in"
+        finish_table
+    fi
+    attach_part 2 rw || err_exit "Could not attach partition 2 of $IMGFILE to read its filesystem"
+    fs_info "$PART_DEV"
+    [[ "$FS_CLEAN" == TRUE ]] \
+        || warn "The root filesystem of $IMGFILE is not marked clean; it is checked before the copy"
+    if (( FS_BYTES + GROW_SLACK * 512 < P2_SECTORS * 512 )); then
+        warn "The root filesystem of $IMGFILE is smaller than its partition; growing it to fill the partition"
+        grow_fs "$PART_DEV"
+    fi
+
+    # What the copy will write must fit beside the stale files it replaces, with the reserve to
+    # spare; the image grows to whichever of that and twice the reserve is more.
+    if (( RESERVE > 0 )) && [[ "$CREATE" != TRUE ]]; then
+        measure_need "$PART_DEV"
+        if [[ -n "$NEED_MB" ]] && (( NEED_MB + RESERVE > target )); then
+            target=$(( NEED_MB + RESERVE ))
+        fi
+        if [[ -n "$NEED_MB" ]] && (( FS_FREE_MB >= RESERVE && FS_FREE_MB < NEED_MB + RESERVE )); then
+            for_copy=1
+        fi
+    fi
+    short="the reserve of $RESERVE MB"
+    (( for_copy )) && short="the $NEED_MB MB the copy will write plus the reserve of $RESERVE MB"
+
+    if (( RESERVE > 0 && ( FS_FREE_MB < RESERVE || for_copy ) )); then
+        add_mb=$(( (target - FS_FREE_MB + 1023) / 1024 * 1024 ))
+        new_bytes=$(( FILE_SECTORS * 512 + add_mb * ONEMB ))
+        disk_bytes="$(blockdev --getsize64 "$ROOT_DEV")"
+        require_number "size of the host's disk $ROOT_DEV" "$disk_bytes"
+        # The grow adds room the copies will fill, so the backup disk must have it free now.
+        target_free="$(last_line_of df --output=avail -B1 -- "$dir")"
+        target_free="${target_free// /}"
+        require_number "free space in $dir" "$target_free"
+        if (( new_bytes > disk_bytes )); then
+            error "The root filesystem of $IMGFILE has $FS_FREE_MB MB free, less than $short, but growing the image by $add_mb MB would make it larger than the host's disk $ROOT_DEV ($disk_bytes bytes), which it could then not be restored to; not growing it"
+            SIZE_ERRORS=$(( SIZE_ERRORS + 1 ))
+        elif (( target_free < add_mb * ONEMB )); then
+            error "The root filesystem of $IMGFILE has $FS_FREE_MB MB free, less than $short, but $dir has only $(( target_free / ONEMB )) MB free, less than the $add_mb MB a grow adds; not growing it"
+            SIZE_ERRORS=$(( SIZE_ERRORS + 1 ))
+        else
+            info "The root filesystem of $IMGFILE has $FS_FREE_MB MB free, less than $short; growing the image by $add_mb MB"
+            detach_part_loops || err_exit "Could not detach partition 2 of $IMGFILE before growing it"
+            truncate -s +"${add_mb}M" "$IMGFILE" || err_exit "Could not grow $IMGFILE by $add_mb MB"
+            GROWN_MB="$add_mb"
+            read_geometry
+            finish_table
+            attach_part 2 rw || err_exit "Could not attach partition 2 of $IMGFILE to grow its filesystem"
+            grow_fs "$PART_DEV"
+            info "Grew $IMGFILE by $add_mb MB; its root filesystem has $FS_FREE_MB MB free"
+        fi
+    fi
+    detach_part_loops || err_exit "Could not detach partition 2 of $IMGFILE after checking its size"
+}
+
+# =======================================================
+#                     RUN MARKER
+# =======================================================
+# IMGFILE.inprogress exists from before a backup's first write to the image until the image
+# passes its read-only check. Found at the start of a run, it means an earlier run was cut off
+# while the image was half updated: the root filesystem is then checked with e2fsck -f -y before
+# it is mounted, and rsync compares the files' contents rather than only their sizes and dates.
+
+# Set MARKER, and RECOVER to TRUE with a WARN when an earlier run left it, then create it. err_exits
+# when its name is taken by anything but a regular file, or it cannot be written.
+start_marker() {
+    MARKER="$IMGFILE.inprogress"
+    if [[ -L "$MARKER" || ( -e "$MARKER" && ! -f "$MARKER" ) ]]; then
+        err_exit "$MARKER exists but is not a regular file; remove it, then run again"
+    fi
+    if [[ -f "$MARKER" ]]; then
+        warn "$MARKER shows that an earlier run stopped before it finished; this run checks the root filesystem and compares file contents"
+        RECOVER=TRUE
+    fi
+    command : > "$MARKER" || err_exit "Could not create $MARKER"
+}
+
+# Remove MARKER once the image has passed its check. Logs an ERROR when rm fails.
+end_marker() {
+    rm -f -- "$MARKER" || error "Could not remove $MARKER"
+}
+
+# =======================================================
+#                    BACKUP FUNCTION
+# =======================================================
+
+# Set FILTERS to the root copy's excludes: pseudo-filesystems, mount points, the host's
+# persistent-net udev rule and the list rsync writes during the copy, then the -o excludes in their
+# command-line order. $BOOTSRC is excluded here and copied by its own pass; excluding it also keeps
+# --delete-delay from reaching into the boot partition mounted beneath that path. The caller
+# declares FILTERS local.
+root_filters() {
+    local ex
+    FILTERS=()
+    for ex in "$MNTPATH" "$BOOTSRC" /dev /proc /sys /run /tmp /var/swap /mnt /media /lost+found \
+        /etc/udev/rules.d/70-persistent-net.rules "$RSYNC_LIST"; do
+        FILTERS+=(--exclude "$ex")
+    done
+    FILTERS+=("${OPTIONS[@]}")
+}
+
+# Give back to the target disk, with fstrim, the blocks of files deleted in the filesystem mounted
+# at $1, which the sparse image would otherwise keep, and add the bytes trimmed to TRIMMED_BYTES.
+# A failure is a WARN: the image then keeps those blocks, and nothing else is wrong. A backup disk
+# whose filesystem cannot punch holes, as vfat and exFAT cannot, makes the loop device refuse every
+# trim. That WARN comes once: the file IMGFILE.notrim beside the image remembers it, later runs log
+# the refusal as INFO, and forget_notrim, or removing the file, makes the next refusal warn again.
+# Sets TRIM_WORKED or, for such a refusal, TRIM_REFUSED. fstrim runs in the C locale, whose
+# wording tells the refusal apart.
+trim_fs() {
+    local out rc notrim="$IMGFILE.notrim"
+    out="$(env LC_ALL=C fstrim -v "$1" 2>&1)"
+    rc=$?
+    if (( rc != 0 )); then
+        [[ "$out" == *"not supported"* ]] && TRIM_REFUSED=TRUE
+        if [[ "$out" == *"not supported"* && -f "$notrim" && ! -L "$notrim" ]]; then
+            info "fstrim on $1 failed (status $rc): ${out//$'\n'/ }; $notrim records that the backup disk cannot give blocks back"
+        elif [[ "$out" == *"not supported"* ]]; then
+            warn "fstrim on $1 failed (status $rc): ${out//$'\n'/ }; the backup disk cannot give blocks back, so the image keeps the blocks of deleted files. This is logged once; remove $notrim to see it again"
+            [[ -e "$notrim" || -L "$notrim" ]] || command : > "$notrim" || warn "Could not create $notrim"
+        else
+            warn "fstrim on $1 failed (status $rc): ${out//$'\n'/ }; the image keeps the blocks of deleted files"
+        fi
+        return 0
+    fi
+    TRIM_WORKED=TRUE
+    info "[FSTRIM] ${out//$'\n'/ }"
+    [[ "$out" =~ \(([0-9]+)\ bytes\) ]] && TRIMMED_BYTES=$(( TRIMMED_BYTES + BASH_REMATCH[1] ))
+    return 0
+}
+
+# After the run's trims: when one worked and none was refused as not supported, the backup disk
+# gives blocks back, so remove IMGFILE.notrim and let a later refusal warn again. A filesystem that
+# refuses while the other trims keeps the file, so the WARN does not come back every run.
+forget_notrim() {
+    local notrim="$IMGFILE.notrim"
+    [[ "$TRIM_WORKED" == TRUE && "$TRIM_REFUSED" == FALSE && -f "$notrim" && ! -L "$notrim" ]] || return 0
+    rm -f -- "$notrim" && info "fstrim works on the backup disk now; removed $notrim"
+    return 0
+}
+
+# =======================================================
+#                     FREEZE COPY
+# =======================================================
+# A --freeze-copy file is an image file that an app has attached to a loop device and mounted. The
+# root pass leaves it out; copy_frozen then copies it while every filesystem mounted read-write
+# from it is frozen, so no write lands in the file during its copy. The copy is as consistent as
+# after a power cut, which ext4's journal and a database's own log recover from. A watchdog in a
+# session of its own thaws those filesystems after FREEZE_MAX seconds even if the run is killed.
+
+# Set FREEZE_MNTS to one mount point of each filesystem mounted read-write from a loop device that
+# file $1 backs, or from a partition or mapping on such a device, and FREEZE_NOTE to why there is
+# none: the file is not attached, nothing from it is mounted, or it is mounted read-only. Sets
+# FREEZE_UNSEEN to TRUE when the file is attached and no mount of it is in sight, which a mount
+# in another mount namespace also looks like. Returns 1, with FREEZE_NOTE saying which, when
+# losetup or lsblk fails, so a failed lookup never passes for a file nothing is mounted from.
+freeze_targets() {
+    local loop dev opts target out
+    local -a loops devs
+    FREEZE_MNTS=()
+    FREEZE_UNSEEN=FALSE
+    if ! out="$(loop_devices "$1")"; then
+        FREEZE_NOTE="losetup -j could not list its loop devices"
+        return 1
+    fi
+    read -r -a loops <<< "$out"
+    if (( ${#loops[@]} == 0 )); then
+        FREEZE_NOTE="it is not attached to a loop device"
+        return 0
+    fi
+    FREEZE_NOTE="no filesystem on its loop device is mounted"
+    FREEZE_UNSEEN=TRUE
+    for loop in "${loops[@]}"; do
+        if ! out="$(lsblk -nrpo NAME "$loop" 2>/dev/null)" || [[ -z "$out" ]]; then
+            FREEZE_NOTE="lsblk could not list the devices on $loop"
+            return 1
+        fi
+        mapfile -t devs <<< "$out"
+        for dev in "${devs[@]}"; do
+            # A filesystem mounted twice, as by a bind mount, is frozen once, through its first
+            # read-write mount point. findmnt is unguarded, unlike losetup and lsblk: it exits 1
+            # both when it fails and when nothing is mounted, and require_tools checked it is
+            # there.
+            while read -r opts target; do
+                [[ -n "$target" ]] || continue
+                FREEZE_UNSEEN=FALSE
+                if [[ ",$opts," == *,rw,* ]]; then
+                    FREEZE_MNTS+=("$target")
+                    continue 2
+                fi
+                FREEZE_NOTE="its filesystem is mounted read-only"
+            done < <(findmnt -ln -o OPTIONS,TARGET -S "$dev" 2>/dev/null)
+        done
+    done
+}
+
+# Return 0, and set HOLD_MNT and HOLD_PATH, when one of FREEZE_MNTS is a filesystem that also holds
+# a path this run writes while the freeze lasts: the log, the rsync list, the run directory, where
+# the watchdog's file lies, the image's folder, which the copy writes through its loop device, or
+# the temp directory, where run_logged makes a file. Frozen, it would have the run wait on its own
+# write until the watchdog thaws. A path not made yet is looked up through the nearest folder that
+# exists. findmnt adds [/dir] to the source of a bind mount or btrfs subvolume, so only the device
+# before it is compared. A filesystem stacked on the frozen one, such as an overlay, has a source
+# of its own and is not seen. Returns 1 when none does.
+freeze_holds_run() {
+    local i mnt src probe
+    local -a paths names sources=()
+    (( ${#FREEZE_MNTS[@]} )) || return 1
+    paths=("$LOGFILE" "$RSYNC_LIST" "$RUNDIR" "${IMGFILE%/*}" "${TMPDIR:-/tmp}")
+    names=("the run's log" "the run's rsync list" "the run directory" "the image's folder"
+        "the temp directory")
+    for i in "${!paths[@]}"; do
+        probe="${paths[i]:-/}"
+        while [[ ! -e "$probe" && "$probe" == /?* ]]; do
+            probe="${probe%/*}"
+            probe="${probe:-/}"
+        done
+        src="$(last_line_of findmnt -n -o SOURCE -T "$probe")"
+        sources[i]="${src%%\[*}"
+    done
+    for mnt in "${FREEZE_MNTS[@]}"; do
+        src="$(last_line_of findmnt -n -o SOURCE -M "$mnt")"
+        src="${src%%\[*}"
+        [[ -n "$src" ]] || continue
+        for i in "${!paths[@]}"; do
+            if [[ "${sources[i]}" == "$src" ]]; then
+                HOLD_MNT="$mnt"
+                HOLD_PATH="${names[i]} ${paths[i]}"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+# Start the watchdog: a shell in a session of its own, so a kill of the run's process group misses
+# it, that sleeps FREEZE_MAX seconds, creates $FIRED and thaws the mount points given as
+# arguments. It holds neither the lock nor the log. Sets WATCHDOG_PID.
+start_watchdog() {
+    FIRED="$RUNDIR/freeze-watchdog.fired"
+    rm -f -- "$FIRED"
+    # shellcheck disable=SC2016
+    setsid sh -c 'sleep "$1"; : > "$2"; shift 2; for m in "$@"; do fsfreeze -u "$m"; done' \
+        watchdog "$FREEZE_MAX" "$FIRED" "$@" < /dev/null > /dev/null 2>&1 9>&- &
+    WATCHDOG_PID=$!
+}
+
+# Stop the watchdog, if one runs, and wait for it to end. setsid made it the leader of a process
+# group of its own, so the kill reaches its sleep too, which would otherwise linger. Returns 0:
+# a watchdog that has already ended fails both kills, and the one killed here waits with 143, and
+# neither is a fault, so a caller under set -e must not stop on them.
+stop_watchdog() {
+    [[ -n "$WATCHDOG_PID" ]] || return 0
+    kill -- "-$WATCHDOG_PID" 2>/dev/null || kill "$WATCHDOG_PID" 2>/dev/null || :
+    wait "$WATCHDOG_PID" 2>/dev/null || :
+    WATCHDOG_PID=""
+}
+
+# Stop the watchdog, then thaw what this run froze for the copy of $FREEZE_FILE and add the
+# frozen seconds to FREEZE_S. When the watchdog had fired first, the copy ran partly unfrozen:
+# that is an ERROR, and what the watchdog may not have thawed yet is thawed quietly. A thaw that
+# fails is an ERROR naming the command that thaws by hand.
+end_freeze() {
+    local mnt out
+    stop_watchdog
+    if [[ -n "$FIRED" && -e "$FIRED" ]]; then
+        error "The freeze watchdog thawed ${FROZEN[*]} after $FREEZE_MAX s, before the copy of $FREEZE_FILE ended; the image's copy of $FREEZE_FILE may be inconsistent"
+        # The watchdog has thawed these already, unless it was stopped midway; a thaw that
+        # finds one thawed fails, and that is no fault.
+        for mnt in "${FROZEN[@]}"; do
+            fsfreeze -u "$mnt" > /dev/null 2>&1 || :
+        done
+        rm -f -- "$FIRED"
+    else
+        for mnt in "${FROZEN[@]}"; do
+            if out="$(fsfreeze -u "$mnt" 2>&1)"; then
+                info "Thawed $mnt after $(( SECONDS - FREEZE_MARK )) s"
+            else
+                error "Could not thaw $mnt (${out//$'\n'/ }); thaw it with: fsfreeze -u $mnt"
+            fi
+        done
+    fi
+    (( ${#FROZEN[@]} )) && FREEZE_S=$(( FREEZE_S + SECONDS - FREEZE_MARK ))
+    FROZEN=()
+}
+
+# Copy the --freeze-copy file $1 into the mounted image, beside where the root pass would have put
+# it, with that pass's own rsync options, while every filesystem mounted read-write from it is
+# frozen. A file with no such filesystem is copied as it is, with an INFO saying why, or a WARN
+# when it is attached and no mount of it is in sight, which also counts it in UNFROZEN. A freeze
+# that would hold a path the run writes, or that fails, keeps the image's earlier copy of the
+# file, the failed one after it thawed what it froze; each, a failed copy and a fired watchdog
+# log an ERROR, which withholds the success line.
+copy_frozen() {
+    local mnt out rc
+    local -a checksum=()
+    [[ "$RECOVER" == TRUE ]] && checksum=(--checksum)
+    FREEZE_FILE="$1"
+    if ! freeze_targets "$1"; then
+        error "Could not tell which filesystems are mounted from $1 ($FREEZE_NOTE); keeping the image's earlier copy of $1"
+        return 0
+    fi
+    # The preflight refused this already; an app can mount between it and this pass.
+    if freeze_holds_run; then
+        error "Not freezing $HOLD_MNT for the copy of $1: it holds $HOLD_PATH, which the run writes during the copy; keeping the image's earlier copy of $1"
+        return 0
+    fi
+    if (( ${#FREEZE_MNTS[@]} == 0 )) && [[ "$FREEZE_UNSEEN" == TRUE ]]; then
+        warn "Copying $1 without a freeze: $FREEZE_NOTE; a mount in another mount namespace, such as a container's, is not seen and not frozen"
+        UNFROZEN=$(( UNFROZEN + 1 ))
+    elif (( ${#FREEZE_MNTS[@]} == 0 )); then
+        info "Copying $1 without a freeze: $FREEZE_NOTE"
+    else
+        start_watchdog "${FREEZE_MNTS[@]}"
+        FREEZE_MARK=$SECONDS
+        for mnt in "${FREEZE_MNTS[@]}"; do
+            sync -f -- "$mnt"
+            # Listed before the freeze, so a signal that ends the run right after it still has
+            # cleanup thaw this mount point.
+            FROZEN+=("$mnt")
+            if ! out="$(fsfreeze -f "$mnt" 2>&1)"; then
+                unset 'FROZEN[-1]'
+                error "Could not freeze $mnt for the copy of $1 (${out//$'\n'/ }); keeping the image's earlier copy of $1"
+                end_freeze
+                return 0
+            fi
+            info "Froze $mnt for the copy of $1"
+        done
+    fi
+    run_logged RSYNC-FREEZE rsync -aHAX --numeric-ids --sparse --inplace --no-whole-file \
+        "${checksum[@]}" --stats --log-file="$RSYNC_LIST" "$1" "$MNTPATH${1%/*}/"
+    rc=$?
+    (( rc == 0 )) || error "Rsync of $1 failed (exit $rc)"
+    if [[ -n "$WATCHDOG_PID" ]] || (( ${#FROZEN[@]} )); then
+        end_freeze
+    fi
+    return 0
+}
+
+# Return 0 for rsync status $1 when the copy is complete: 0, or 24, files that vanished while it
+# ran, which a live root filesystem always has.
+rsync_ok() {
+    (( $1 == 0 || $1 == 24 ))
+}
+
+# Mirror the live / and the boot filesystem into the image, give the blocks of deleted files back to
+# the target disk, then unmount the image and detach its loop devices. Empties $RSYNC_LIST and
+# makes it root's alone before anything mounts. With --delete-delay, files gone from / are removed
+# from the image, so this is the step that makes a bad source destroy the backup. Sets RSYNC_S and
+# TRIM_S to the seconds of the copy and of the trim.
+backup() {
+    local mark file
+    local -a FILTERS=() checksum=()
+    info "Starting backup to $IMGFILE"
+
+    # rsync appends to its --log-file, so the list starts empty to hold this copy alone. It names
+    # every path the copy changes, and emptying keeps an existing file's mode, hence the chmod.
+    # `command` keeps a failed redirection from ending a POSIX-mode shell, as in take_lock.
+    command : > "$RSYNC_LIST" || err_exit "Could not empty the rsync file list $RSYNC_LIST"
+    chmod 0600 -- "$RSYNC_LIST" || err_exit "Could not change the mode of $RSYNC_LIST to 0600"
+
+    mntimg
+    sync
+    root_filters
+    # The pass after this one copies each --freeze-copy file. Excluded, its copy in the image
+    # stays, because --delete-delay never deletes what a filter excludes.
+    for file in "${FREEZE_FILES[@]}"; do
+        FILTERS+=(--exclude "$file")
+    done
+    # After a cut, a file rsync was writing in place can keep its old size and date, which the
+    # quick check alone would take as unchanged.
+    [[ "$RECOVER" == TRUE ]] && checksum=(--checksum)
+
+    # -a with -H, -A and -X copies hard links, ACLs and extended attributes, file capabilities
+    # among them, so the restored system matches the host. --inplace with --no-whole-file writes
+    # only the changed blocks of a changed file into its old copy, so a large file that changes a
+    # little needs no room in the image for a second copy; --sparse keeps holes as holes, which
+    # keeps the .img sparse; --one-file-system stops the copy at the edges of /. Without
+    # --partial an interrupted transfer leaves no stray partial file, and without
+    # --ignore-errors an I/O error on the source turns rsync's deletions off.
+    mark=$SECONDS
+    run_logged RSYNC rsync -aHAX --numeric-ids --sparse --inplace --no-whole-file --one-file-system \
+        --delete-delay "${checksum[@]}" --stats --log-file="$RSYNC_LIST" "${FILTERS[@]}" / "$MNTPATH/"
+    RSYNC_RC=$?
+    rsync_ok "$RSYNC_RC" || err_exit "Rsync backup failed (exit $RSYNC_RC)"
+
+    for file in "${FREEZE_FILES[@]}"; do
+        copy_frozen "$file"
+    done
+
+    # The room the copy left in the image's root filesystem, for the run summary, counted as the
+    # grow counts it: root's reserved blocks included.
+    FREE_MB="$(free_mb_of "$MNTPATH")"
+
+    # Recreate the mount points excluded from the rsync above with the modes a host gives
+    # them, not the umask's 0700: 0755, and 1777 for the world-writable, sticky tmp. Their
+    # parent is the mounted root, so -m reaches every one that -p makes.
+    # shellcheck disable=SC2174
+    mkdir -p -m 0755 "$MNTPATH"/{dev,lost+found,media,mnt,proc,run,sys,tmp}
+    chmod 1777 "$MNTPATH/tmp"
+
+    # $BOOTSRC is its own filesystem, so --one-file-system stops the pass above at its
+    # edge. Without this second pass the image's boot partition stays empty and the
+    # restored card has no firmware or kernel to start from. -rt rather than -a because
+    # vfat carries no ownership or permissions to preserve, and its two-second timestamp
+    # granularity would otherwise recopy every file each run.
+    run_logged RSYNC-BOOT rsync -rt --delete --modify-window=2 --stats "$BOOTSRC/" "$BOOTMNT/"
+    BOOT_RC=$?
+    rsync_ok "$BOOT_RC" || err_exit "Rsync of $BOOTSRC failed (exit $BOOT_RC)"
+    RSYNC_S=$(( SECONDS - mark ))
+
+    # Reassert the host's boot and root labels on the image. Both are advisory
+    # here: a failure is discarded with the output and never logged.
+    fatlabel "$BOOT_LOOP" "$BOOT_LABEL" &>/dev/null
+    e2label "$ROOT_LOOP" "$ROOT_LABEL" &>/dev/null
+
+    mark=$SECONDS
+    TRIMMED_BYTES=0 TRIM_WORKED=FALSE TRIM_REFUSED=FALSE
+    trim_fs "$MNTPATH"
+    trim_fs "$BOOTMNT"
+    forget_notrim
+    TRIMMED_MB=$(( TRIMMED_BYTES / ONEMB ))
+    TRIM_S=$(( SECONDS - mark ))
+
+    # Sync the filesystem and unmount the image
+    sync
+    umount_safe || err_exit "Could not unmount the image after the backup"
+    detach_part_loops || err_exit "Could not detach the loop devices after the backup"
+
+    info "Image written and unmounted"
+}
+
+# =======================================================
+#                         USAGE
+# =======================================================
+
+# Print the option summary to stdout and return; the caller picks the stream and the
+# exit status.
+usage() {
+    echo "Usage: $0 [options] IMGFILE"
+    echo "       $0 [options] -i PATH[,SIZE_MB]"
+    echo "Options:"
+    echo "  -i,--initial   PATH[,SIZE_MB] Create the image at PATH instead of naming IMGFILE; refused if it exists"
+    echo "  -g,--grow      MB Keep at least MB free in the image, growing it when less (0 to 1048576, default 4096; 0 never grows it)"
+    echo "  -o,--option    --exclude=PATTERN or --exclude-from=/FILE for the root rsync (can be repeated)"
+    echo "  -k,--keep      N Keep the newest N weekly copies of the image, 0 to 99 (default 3; 0 turns them off)"
+    echo "  --freeze-copy  FILE Copy FILE, an image file a loop device holds, while its mounted filesystems are frozen (can be repeated)"
+    echo "  --verify       Check the image read-only and exit, without a backup"
+    echo "  -h,--help      Show this help"
+    echo "  --version      Print the version and exit"
+}
+
+# Log $1 as an ERROR, print the usage text to stderr and exit 64. Never returns. Runs
+# before the lock and the traps, so there is nothing to tear down.
+usage_error() {
+    error "$1"
+    usage >&2
+    exit 64
+}
+
+# =======================================================
+#              DEPENDENCY CHECKS & SAFETY
+# =======================================================
+# main runs these in this order once the options are parsed: require_root and take_lock before
+# the traps are set, require_tools, detect_host, preflight_target, preflight_freeze and
+# prepare_rundir after, and finish_rotation and secure_image for a backup into an existing image
+# once release_stale_mounts has run. Every refusal from require_tools through preflight_freeze
+# exits before anything is written.
+
+# Check for root privileges. The script needs to mount the image and loop device, which requires root.
+# err_exits for any other caller.
+require_root() {
+    # Arithmetic, so an id that prints nothing is a syntax error that lets the run go on; mount
+    # and losetup then refuse a caller that is not root.
+    if (( $(id -u) != 0 )); then
+        err_exit "$0 must be run as root user"
+    fi
+}
+
+# Refuse to start beside another copy: two runs would rsync into the same image
+# through separate loop devices. Opens $LOCKFILE on fd 9 and holds a non-blocking
+# flock on it until the script and every child that inherited fd 9 exit. Exits 75
+# when the file cannot be opened or the lock is held. `command` keeps a failed
+# redirection from ending the shell in POSIX mode before the ERROR is logged.
+take_lock() {
+    if ! command exec 9>"$LOCKFILE"; then
+        error "Cannot open lock file $LOCKFILE"
+        exit 75
+    fi
+    if ! flock -n 9; then
+        error "image-backup is already running (lock $LOCKFILE held)"
+        exit 75
+    fi
+}
+
+# Print the first line that command "$@" writes to stdout or stderr, or 'unknown' when
+# it fails or prints nothing. Logs nothing and never exits, so it is safe inside $(...).
+first_output_line() {
+    local out line
+    out="$("$@" 2>&1)" || out=""
+    IFS= read -r line <<< "$out"
+    printf '%s' "${line:-unknown}"
+}
+
+# Print the last non-blank line command "$@" writes to stdout, trimmed of surrounding blanks,
+# or nothing when it writes none. findmnt lists every filesystem stacked on one mount point in
+# mount order, so its last line is the one on top, the one a path resolves through. Logs
+# nothing and never exits, so it is safe inside $(...).
+last_line_of() {
+    local line last=""
+    while read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] && last="$line"
+    done < <("$@")
+    printf '%s' "$last"
+}
+
+# Check that every external tool the run calls is on PATH, fsfreeze and setsid only with
+# --freeze-copy, then log the versions of
+# rsync, e2fsck, sgdisk and sfdisk in one INFO line. Reads no stdin and installs nothing.
+# err_exits 75 with one error naming every missing tool.
+require_tools() {
+    local tool
+    local -a missing=()
+    for tool in rsync sgdisk sfdisk partx losetup blockdev blkid findmnt lsblk e2fsck fsck.fat \
+        resize2fs tune2fs mkfs.ext4 mkfs.vfat fatlabel e2label mount umount mountpoint udevadm \
+        fstrim truncate df realpath; do
+        command -v "$tool" &>/dev/null || missing+=("$tool")
+    done
+    if (( ${#FREEZE_FILES[@]} )); then
+        for tool in fsfreeze setsid; do
+            command -v "$tool" &>/dev/null || missing+=("$tool")
+        done
+    fi
+    (( ${#missing[@]} == 0 )) || err_exit "Required tool(s) missing from PATH: ${missing[*]}" 75
+
+    info "Tool versions: $(first_output_line rsync --version); $(first_output_line e2fsck -V);" \
+        "$(first_output_line sgdisk --version); $(first_output_line sfdisk --version)"
+}
+
+# Print the value of tag $2 that blkid reads from device $1, or nothing.
+blkid_tag() {
+    blkid "$1" -s "$2" -o value
+}
+
+# Read the running system's root and boot partitions, their disk and the UUIDs and labels
+# every image build restores. Sets ROOT_PART, BOOT_PART, ROOT_DEV, ROOT_TYPE, PTTYPE,
+# PTUUID, PARTUUID_B, PARTUUID_R, BOOTSRC, BOOTMNT, BOOT_LABEL and ROOT_LABEL.
+# err_exits 75 unless the host is a GPT disk with boot as p1 and an ext4 root as p2.
+detect_host() {
+    local uuid_re='^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+    local root_disk boot_disk part1 part2
+
+    # findmnt appends [/dir] to the SOURCE of a bind mount; the device is what precedes it.
+    # Of the filesystems stacked on one mount point, last_line_of takes the one on top.
+    ROOT_PART="$(last_line_of findmnt -n -o SOURCE -M /)"
+    ROOT_PART="${ROOT_PART%%\[*}"
+    [[ -n "$ROOT_PART" ]] || err_exit "Cannot identify the device mounted at /" 75
+
+    # Locate the live boot filesystem. $BOOTSRC is where the vfat is mounted now and
+    # $BOOTMNT the same path inside the image, so the copy lands where this system's own
+    # fstab looks for it. A $BOOTSRC already set from IB_BOOTSRC replaces the probe.
+    if [[ -z "$BOOTSRC" ]]; then
+        if findmnt -n -M /boot/firmware &>/dev/null; then BOOTSRC="/boot/firmware"; else BOOTSRC="/boot"; fi
+    fi
+    printf -v BOOTMNT '%s%s' "$MNTPATH" "$BOOTSRC"
+    BOOT_PART="$(last_line_of findmnt -n -o SOURCE -M "$BOOTSRC")"
+    BOOT_PART="${BOOT_PART%%\[*}"
+    [[ -n "$BOOT_PART" ]] || err_exit "$BOOTSRC is not a mount point; cannot identify the boot filesystem" 75
+
+    # The image is one disk, so boot and root must come from one disk of the host. Read
+    # through last_line_of for its trimming, so column padding cannot fail the comparison.
+    root_disk="$(last_line_of lsblk -no PKNAME "$ROOT_PART")"
+    boot_disk="$(last_line_of lsblk -no PKNAME "$BOOT_PART")"
+    [[ -n "$root_disk" ]] || err_exit "Cannot identify the disk holding the root partition $ROOT_PART" 75
+    [[ "$boot_disk" == "$root_disk" ]] || err_exit "Boot partition $BOOT_PART (disk '$boot_disk') and root partition $ROOT_PART (disk '$root_disk') are not on one disk" 75
+    ROOT_DEV="/dev/$root_disk"
+
+    # The image is always GPT with an ext4 root, so only such a host restores from it.
+    # The UUIDs read here are what -i writes into the image's table, so a restored image keeps
+    # booting.
+    ROOT_TYPE="$(blkid_tag "$ROOT_PART" TYPE)"
+    PTTYPE="$(blkid_tag "$ROOT_DEV" PTTYPE)"
+    [[ "$PTTYPE" == "gpt" ]] || err_exit "Unsupported partition table type '$PTTYPE' on $ROOT_DEV; only GPT hosts are supported" 75
+    [[ "$ROOT_TYPE" == "ext4" ]] || err_exit "Unsupported root filesystem type '$ROOT_TYPE' on $ROOT_PART; only ext4 roots are supported" 75
+    PARTUUID_B="$(blkid_tag "$BOOT_PART" PARTUUID)"
+    PARTUUID_R="$(blkid_tag "$ROOT_PART" PARTUUID)"
+    PTUUID="$(blkid_tag "$ROOT_DEV" PTUUID)"
+    [[ "$PTUUID" =~ $uuid_re ]] || err_exit "Host PTUUID '$PTUUID' of $ROOT_DEV is not a GPT GUID" 75
+    [[ "$PARTUUID_B" =~ $uuid_re ]] || err_exit "Host PARTUUID '$PARTUUID_B' of $BOOT_PART is not a GPT GUID" 75
+    [[ "$PARTUUID_R" =~ $uuid_re ]] || err_exit "Host PARTUUID '$PARTUUID_R' of $ROOT_PART is not a GPT GUID" 75
+
+    # -i lays out boot as partition 1 and root as partition 2.
+    part1="$(sfdisk --part-uuid "$ROOT_DEV" 1)"
+    part2="$(sfdisk --part-uuid "$ROOT_DEV" 2)"
+    [[ "${part1,,}" == "${PARTUUID_B,,}" ]] || err_exit "Boot partition $BOOT_PART (PARTUUID $PARTUUID_B) is not partition 1 of $ROOT_DEV (PARTUUID '$part1')" 75
+    [[ "${part2,,}" == "${PARTUUID_R,,}" ]] || err_exit "Root partition $ROOT_PART (PARTUUID $PARTUUID_R) is not partition 2 of $ROOT_DEV (PARTUUID '$part2')" 75
+
+    # The image carries the host's labels; boot and rootfs stand in for an unlabelled one.
+    BOOT_LABEL="$(blkid "$BOOT_PART" -s LABEL -o value)"
+    ROOT_LABEL="$(blkid "$ROOT_PART" -s LABEL -o value)"
+    BOOT_LABEL="${BOOT_LABEL:-boot}"
+    ROOT_LABEL="${ROOT_LABEL:-rootfs}"
+}
+
+# Refuse, before anything touches it, a target the image does not belong at: a path that does
+# not end in a file name or names a symlink; a directory that is missing, on the host's root or
+# boot filesystem or a loop device, or that a user other than root could write to or replace;
+# without -i, a missing image or one whose disk id is not the host's PTUUID. Canonicalises
+# IMGFILE. err_exits 75, or 64 when -i names a path that exists.
+preflight_target() {
+    local path dir src tgt owner mode disk_id up
+    local fix="move the image into a root-owned 0700 directory, for example one made with 'install -d -m 0700 -o root -g root DIR', with every directory above it also owned by root and not writable by group or others, such as /mnt/backup as root 0755"
+
+    # After a trailing '/', '.' or '..', both [[ -L ]] and realpath see through a final symlink.
+    case "${IMGFILE##*/}" in
+        ''|.|..) err_exit "Image path $IMGFILE does not end in a file name; name the image file itself" 75 ;;
+    esac
+    [[ ! -L "$IMGFILE" ]] || err_exit "Image $IMGFILE is a symlink; name the image file itself" 75
+    path="$(realpath -m -- "$IMGFILE")" || err_exit "Cannot resolve the image path $IMGFILE" 75
+    IMGFILE="$path"
+    dir="${IMGFILE%/*}"
+    dir="${dir:-/}"
+    [[ -d "$dir" ]] || err_exit "Image directory $dir is missing - is the target disk mounted?" 75
+
+    # A missing backup disk leaves its mount point on the root filesystem, and an image
+    # written there fills the disk it backs up. Only the mount on top counts: a root-backed
+    # mount stacked over the backup disk's mount point is where the image would land.
+    read -r src tgt <<< "$(last_line_of findmnt -n -o SOURCE,TARGET -T "$dir")"
+    src="${src%%\[*}"
+    if [[ -z "$src" || "$src" == "$ROOT_PART" || "$src" == "$BOOT_PART" || "$tgt" == "/" \
+        || "$tgt" == "$BOOTSRC" || "$src" =~ ^/dev/loop ]]; then
+        err_exit "Image directory $dir is on '$src' mounted at '$tgt', not on a separate backup disk; refusing to write there" 75
+    fi
+
+    # Only root may change what the directory holds: another owner, or a group or others with
+    # write access, could swap the image for another file between these checks and the writes.
+    # stat's %a prints no leading zeros, so a mode such as 0055 has fewer than three digits.
+    read -r owner mode <<< "$(stat -c '%u %a' -- "$dir")"
+    if [[ ! "$owner" =~ ^[0-9]+$ || ! "$mode" =~ ^[0-7]{1,4}$ ]]; then
+        err_exit "Cannot read the owner and mode of image directory $dir" 75
+    fi
+    if (( owner != 0 || (8#$mode & 8#022) != 0 )); then
+        err_exit "Image directory $dir has owner uid $owner and mode $mode, but only root may own or write to it; $fix" 75
+    fi
+
+    # Whoever can write to a directory above it can rename the image directory away and put one
+    # of their own in its place, so every directory up to / must be root's as well. The sticky
+    # bit, as on /tmp, already keeps others from renaming the entries root owns.
+    up="$dir"
+    while [[ "$up" != / ]]; do
+        up="${up%/*}"
+        up="${up:-/}"
+        read -r owner mode <<< "$(stat -c '%u %a' -- "$up")"
+        if [[ ! "$owner" =~ ^[0-9]+$ || ! "$mode" =~ ^[0-7]{1,4}$ ]]; then
+            err_exit "Cannot read the owner and mode of directory $up above image directory $dir" 75
+        fi
+        if (( owner != 0 || ((8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0) )); then
+            err_exit "Directory $up above image directory $dir has owner uid $owner and mode $mode, but root must own it and, unless it is sticky, only root may write to it; $fix" 75
+        fi
+    done
+
+    if [[ "$CREATE" == "TRUE" ]]; then
+        # -L as well, because a dangling link fails -e yet still occupies the name.
+        if [[ -e "$IMGFILE" || -L "$IMGFILE" ]]; then
+            err_exit "Image $IMGFILE already exists; drop -i to back up into it" 64
+        fi
+        return 0
+    fi
+
+    [[ -e "$IMGFILE" ]] || err_exit "Image $IMGFILE is missing - create it with -i" 75
+    [[ -f "$IMGFILE" ]] || err_exit "$IMGFILE is not an image of this host: not a regular file" 75
+    # A file with no table or another disk id is refused; both refusals point at sfdisk -d for
+    # a look at what is there.
+    disk_id="$(sfdisk --disk-id "$IMGFILE")" \
+        || err_exit "$IMGFILE is not an image of this host: sfdisk cannot read its disk id (exit $?); check it with sfdisk -d" 75
+    if [[ "${disk_id,,}" != "${PTUUID,,}" ]]; then
+        err_exit "$IMGFILE is not an image of this host: disk id '$disk_id', host PTUUID $PTUUID; check it with sfdisk -d" 75
+    fi
+}
+
+# Refuse with exit 75, before anything is written, each --freeze-copy file that the root copy would
+# not take as one regular file: it must be named by its real absolute path with no character rsync
+# reads as a pattern, be a regular file on the root filesystem, lie under none of the root copy's
+# excludes, -o's plain paths included, and not be the image. A pattern in -o that matches it is
+# not checked; docs/freeze-copy.md says not to exclude a --freeze-copy file. Refuse one, too,
+# whose frozen filesystem would hold a path the run writes during its copy, as freeze_holds_run
+# finds. A failed look-up of its mounts is not refused: the freeze pass logs it and keeps the
+# earlier copy.
+preflight_freeze() {
+    local file real target ex
+    local -a FILTERS=()
+    (( ${#FREEZE_FILES[@]} )) || return 0
+    root_filters
+    for file in "${FREEZE_FILES[@]}"; do
+        [[ "$file" == /* ]] || err_exit "--freeze-copy $file is not an absolute path" 75
+        [[ "$file" != *[][*?\\]* ]] \
+            || err_exit "--freeze-copy $file holds one of * ? [ ] \\, which rsync reads as a pattern" 75
+        [[ -f "$file" && ! -L "$file" ]] || err_exit "--freeze-copy $file is not a regular file" 75
+        real="$(realpath -e -- "$file")" || err_exit "Cannot resolve the path $file given to --freeze-copy" 75
+        [[ "$real" == "$file" ]] \
+            || err_exit "--freeze-copy $file is not the file's real path, $real; name it by that path" 75
+        [[ "$file" != "$IMGFILE" ]] || err_exit "--freeze-copy $file is the image itself" 75
+        target="$(last_line_of findmnt -n -o TARGET -T "$file")"
+        [[ -n "$target" ]] || err_exit "findmnt cannot tell which filesystem holds the --freeze-copy file $file" 75
+        [[ "$target" == / ]] \
+            || err_exit "--freeze-copy $file is on the filesystem mounted at '$target', not on /, so the root copy does not take it" 75
+        for ex in "${FILTERS[@]}"; do
+            case "$ex" in
+                --exclude|--exclude-from=*) continue ;;
+                --exclude=*) ex="${ex#--exclude=}" ;;
+            esac
+            if [[ "$file" == "$ex" || "$file" == "${ex%/}"/* ]]; then
+                err_exit "--freeze-copy $file is excluded from the root copy by $ex" 75
+            fi
+        done
+        if freeze_targets "$file" && freeze_holds_run; then
+            err_exit "--freeze-copy $file would freeze the filesystem mounted at $HOLD_MNT, which holds $HOLD_PATH; move that path or the mount" 75
+        fi
+    done
+}
+
+# Make $RUNDIR, which holds the mount point, a root-owned 0700 directory, creating it or
+# resetting an existing one, so no other user reaches the mounted image through it. err_exits
+# 75 when $RUNDIR is a symlink, whose target install would change instead, or install fails.
+prepare_rundir() {
+    [[ ! -L "$RUNDIR" ]] || err_exit "Run directory $RUNDIR is a symlink; refusing to mount the image through it" 75
+    install -d -m 0700 -o root -g root "$RUNDIR" \
+        || err_exit "Cannot make the run directory $RUNDIR a root-owned 0700 directory" 75
+}
+
+# Set file $1 to owner root:root and mode 0600 and read both back, so only root can read the
+# host's secrets in it. err_exits 1 when chown, chmod or the read-back fails, and 75 when the
+# file still has another owner or mode, as on vfat, exFAT or a CIFS share without Unix
+# extensions, where both calls succeed and change nothing.
+make_root_only() {
+    local file="$1" perms uid gid mode fstype
+    chown root:root -- "$file" || err_exit "Could not change the owner of $file to root:root"
+    chmod 0600 -- "$file" || err_exit "Could not change the mode of $file to 0600"
+    perms="$(stat -c '%u:%g:%a' -- "$file")"
+    [[ "$perms" =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]] || err_exit "Cannot read the owner and mode of $file"
+    [[ "$perms" != 0:0:600 ]] || return 0
+    IFS=: read -r uid gid mode <<< "$perms"
+    fstype="$(first_output_line stat -f -c %T -- "$file")"
+    err_exit "Image $file still has owner uid $uid, group gid $gid and mode $mode after chown root:root and chmod 0600, so its $fstype filesystem or that filesystem's mount options do not keep them; use a disk that stores Unix owners and modes, or mount this one with uid=0,gid=0 and fmask=0177,dmask=0077 for vfat or exFAT, or file_mode=0600,dir_mode=0700 for CIFS" 75
+}
+
+# Set the existing image to owner root:root and mode 0600 through make_root_only when it has
+# any other, with one WARN naming what it had. Runs before anything attaches the image; one
+# that -i creates goes through make_root_only as its .partial. err_exits when its owner and
+# mode cannot be read or set, 75 when they do not stay set.
+secure_image() {
+    local perms uid gid mode
+    # %a drops leading zeros, as preflight_target notes.
+    perms="$(stat -c '%u:%g:%a' -- "$IMGFILE")"
+    if [[ ! "$perms" =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]]; then
+        err_exit "Cannot read the owner and mode of $IMGFILE"
+    fi
+    [[ "$perms" != 0:0:600 ]] || return 0
+    IFS=: read -r uid gid mode <<< "$perms"
+    warn "Image $IMGFILE has owner uid $uid, group gid $gid and mode $mode; setting it to root:root and 0600"
+    make_root_only "$IMGFILE"
+}
+
+# =======================================================
+#                     PARSE CMDLINE
+# =======================================================
+
+# Exit 64 through usage_error unless option $1 was given a non-empty argument $2. With a
+# third argument, a value starting with '-' is refused too, so "-g -o ..." stops here
+# instead of taking the next option as the value. `shift 2` with one argument left shifts
+# nothing and returns non-zero, so an option in final position would otherwise spin the
+# parse loop on the same token forever.
+need_arg() {
+    [[ -n "${2-}" ]] || usage_error "Option $1 requires an argument"
+    [[ -z "${3-}" || "$2" != -* ]] || usage_error "Option $1 requires an argument, not '$2'"
+}
+
+# Parse the command line. Sets IMGFILE, IMGSIZE, CREATE, RESERVE, KEEP, OPTIONS, FREEZE_FILES and
+# VERIFY. Runs
+# no external command: once the parse reaches -h or --version it prints the usage or the line
+# "image-backup VERSION" to stdout and exits 0; an unknown option, a bad value, --verify with -i,
+# -g, -o, -k or --freeze-copy, a file --freeze-copy names twice, a second image path or none at
+# all exits 64 through usage_error.
+parse_args() {
+    local arg size file
+    local -a fields
+    # Each option given that shapes a backup, as the command line spells it, for --verify to refuse.
+    local -a backup_only=()
+    # Refused unechoed and before anything else: a newline in a logged value splits its line
+    # out of the log contract, and read below would keep only the first line of -i's value.
+    for arg in "$@"; do
+        [[ "$arg" != *$'\n'* ]] || usage_error "An argument contains a newline; each must be one line"
+    done
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            --version) printf 'image-backup %s\n' "$VERSION"; exit 0 ;;
+            # -i takes PATH[,SIZE_MB]. read splits on the comma without globbing, but it
+            # drops a trailing comma, so that is refused separately.
+            # Without SIZE_MB, create_initial_image sizes the image from an rsync dry run,
+            # capped by df.
+            -i|--initial)
+                need_arg "$1" "${2-}" no-dash
+                IFS=, read -r -a fields <<< "$2"
+                if [[ "$2" == *, || ${#fields[@]} -gt 2 || -z "${fields[0]-}" ]]; then
+                    usage_error "Option $1 expects PATH[,SIZE_MB], got '$2'"
+                fi
+                [[ -z "$IMGFILE" ]] || usage_error "More than one image path: '$IMGFILE' and '${fields[0]}'"
+                IMGFILE="${fields[0]}"
+                if (( ${#fields[@]} == 2 )); then
+                    # 10# reads a leading zero as decimal, not octal; the digit limit keeps
+                    # the value inside bash's integer range.
+                    size="${fields[1]}"
+                    if [[ ! "$size" =~ ^[0-9]{1,9}$ ]] || (( 10#$size < 1 || 10#$size > 16777216 )); then
+                        usage_error "Option $1 expects a size of 1 to 16777216 MB, got '$size'"
+                    fi
+                    IMGSIZE=$((10#$size))
+                fi
+                CREATE=TRUE
+                backup_only+=("$1")
+                shift 2 ;;
+            # Only excludes pass: OPTIONS reaches the root rsync in backup() verbatim, where any
+            # other flag could change what the copy deletes. rsync takes a PATTERN starting
+            # '+ ' as an include and a lone '!' as clearing every rule, the script's own
+            # excludes included, so only plain patterns pass.
+            -o|--option)
+                need_arg "$1" "${2-}"
+                [[ "$2" =~ ^--exclude=.+$ || "$2" =~ ^--exclude-from=/.+$ ]] \
+                    || usage_error "Option $1 accepts only --exclude=PATTERN or --exclude-from=/FILE, got '$2'"
+                [[ "$2" != "--exclude=!" && "$2" != "--exclude=+ "* && "$2" != "--exclude=- "* ]] \
+                    || usage_error "Option $1 accepts a plain PATTERN, not a '+ ' or '- ' rule or '!', got '$2'"
+                OPTIONS+=("$2")
+                backup_only+=("$1")
+                shift 2 ;;
+            # The reserve: 0 turns growing off; a negative or non-numeric value is refused here.
+            -g|--grow)
+                need_arg "$1" "${2-}" no-dash
+                [[ "$2" =~ ^[0-9]{1,9}$ ]] || usage_error "Option $1 expects a non-negative number of MB, got '$2'"
+                (( 10#$2 <= 1048576 )) || usage_error "Option $1 expects at most 1048576 MB, got '$2'"
+                RESERVE=$((10#$2))
+                backup_only+=("$1")
+                shift 2 ;;
+            # 0 turns the weekly copies off. 10# and the digit limit work as for -i's SIZE_MB.
+            -k|--keep)
+                need_arg "$1" "${2-}" no-dash
+                if [[ ! "$2" =~ ^[0-9]{1,9}$ ]] || (( 10#$2 > 99 )); then
+                    usage_error "Option $1 expects a number of copies from 0 to 99, got '$2'"
+                fi
+                KEEP=$((10#$2))
+                backup_only+=("$1")
+                shift 2 ;;
+            # preflight_freeze checks each file once the image path is resolved.
+            --freeze-copy)
+                need_arg "$1" "${2-}" no-dash
+                for file in "${FREEZE_FILES[@]}"; do
+                    [[ "$file" != "$2" ]] || usage_error "Option $1 names '$2' twice"
+                done
+                FREEZE_FILES+=("$2")
+                backup_only+=("$1")
+                shift 2 ;;
+            --verify) VERIFY=TRUE; shift ;;
+            -*) usage_error "Unknown option: $1" ;;
+            *)
+                [[ -n "$1" ]] || usage_error "The image path is empty"
+                [[ -z "$IMGFILE" ]] || usage_error "More than one image path: '$IMGFILE' and '$1'"
+                IMGFILE="$1"
+                shift ;;
+        esac
+    done
+
+    # Checked once the whole line is read, so the order of the options does not matter.
+    if [[ "$VERIFY" == "TRUE" ]] && (( ${#backup_only[@]} )); then
+        usage_error "Option --verify cannot be combined with ${backup_only[0]}"
+    fi
+    [[ -n "$IMGFILE" ]] || usage_error "No image file specified"
+}
+
+# =======================================================
+#                READ-ONLY VERIFICATION
+# =======================================================
+# verify_image checks the finished image without writing to it. Each partition is attached
+# read-only at its own offset, with no partition scan, so no pN node or PARTUUID of the image
+# reaches udev, and both filesystems are mounted read-only. Each failed check logs an ERROR,
+# which withholds the success line and the weekly copy.
+
+# Check that $2, a root= value or an fstab source as mount reads it, names partition $3 of the
+# image, attached read-only at $4 with PARTUUID $5: by PARTUUID=, or by the UUID= or LABEL= that
+# blkid -p reads from the filesystem on $4. Logs the clause $1 with an ERROR when it names another,
+# and with a WARN for any other form, such as /dev/mmcblk0p2. Leaves UUID= and LABEL= unchecked
+# when $4 is empty, as when attach_part has failed and logged an ERROR of its own.
+check_source() {
+    local clause="$1" spec="$2" n="$3" dev="$4" want="${2#*=}" have
+    case "$spec" in
+        PARTUUID=*) have="$5" ;;
+        UUID=*|LABEL=*)
+            [[ -n "$dev" ]] || return 0
+            have="$(blkid -p -s "${spec%%=*}" -o value "$dev")" ;;
+        *)
+            warn "$clause, which cannot be checked against its partition $n"
+            return 0 ;;
+    esac
+    # A label is compared as it is; a GUID or a vfat serial number in either case.
+    if [[ "$spec" != LABEL=* ]]; then
+        want="${want,,}"
+        have="${have,,}"
+    fi
+    [[ -n "$have" && "$want" == "$have" ]] || error "$clause, which is not its partition $n"
+}
+
+# Log an ERROR for each boot file of the Raspberry Pi OS layout that the image's boot partition,
+# mounted at $BOOTMNT, lacks: cmdline.txt and config.txt, neither of them empty, and a
+# kernel*.img. A kernel that config.txt loads under another name with kernel= does not count.
+check_boot_files() {
+    local file
+    for file in cmdline.txt config.txt; do
+        if [[ ! -f "$BOOTMNT/$file" || ! -s "$BOOTMNT/$file" ]]; then
+            error "The image's boot partition has no $file, or an empty one"
+        fi
+    done
+    compgen -G "$BOOTMNT/kernel*.img" > /dev/null || error "The image's boot partition has no kernel*.img"
+}
+
+# Check through check_source that the root= parameter in the image's cmdline.txt names its
+# partition 2, attached read-only at $1, with an ERROR when there is none. The parameters must
+# stand on one line, so only the first counts, and the kernel takes the last root= on it. Left to
+# check_boot_files when cmdline.txt is missing or empty.
+check_cmdline_root() {
+    local line="" word root=""
+    local -a words
+    [[ -f "$BOOTMNT/cmdline.txt" && -s "$BOOTMNT/cmdline.txt" ]] || return 0
+    IFS= read -r line < "$BOOTMNT/cmdline.txt"
+    IFS=$' \t\n\r\v\f' read -r -a words <<< "$line"
+    for word in "${words[@]}"; do
+        [[ "$word" == root=* ]] && root="${word#root=}"
+    done
+    if [[ -z "$root" ]]; then
+        error "The image's cmdline.txt has no root= parameter"
+        return 0
+    fi
+    check_source "The image's cmdline.txt gives root=$root" "$root" 2 "$1" "$PARTUUID_R"
+}
+
+# Print fstab source field $1 as mount reads it: each \NNN octal escape, such as \040 for a blank,
+# decoded, and one pair of quotes around the value of a PARTUUID=, UUID= or LABEL= removed, as
+# libmount and blkid do. Logs nothing and never exits, so it is safe inside $(...).
+fstab_source() {
+    local rest="$1" out="" char value quote
+    while [[ "$rest" == *\\* ]]; do
+        out+="${rest%%\\*}"
+        rest="${rest#*\\}"
+        if [[ "$rest" =~ ^[0-7]{3} ]]; then
+            printf -v char '%b' "\\0${rest:0:3}"
+            out+="$char"
+            rest="${rest:3}"
+        else
+            out+="\\"
+        fi
+    done
+    out+="$rest"
+    # blkid ends the value at the last quote that matches its first character, and leaves a value
+    # without one as it is, which then names no partition.
+    case "$out" in
+        PARTUUID=[\"\']*|UUID=[\"\']*|LABEL=[\"\']*)
+            value="${out#*=}"
+            quote="${value:0:1}"
+            value="${value:1}"
+            [[ "$value" != *"$quote"* ]] || out="${out%%=*}=${value%"$quote"*}" ;;
+    esac
+    printf '%s' "$out"
+}
+
+# Check through check_source that every line of the image's /etc/fstab for / names its partition
+# 2, and every line for $BOOTSRC its partition 1, attached read-only at $1 and $2, each source read
+# through fstab_source. Comments, blank lines and lines for other mount points, such as a data
+# disk mounted by UUID, are skipped. An ERROR for a missing fstab, and for one with no line for /
+# or for $BOOTSRC.
+check_fstab() {
+    local fstab="$MNTPATH/etc/fstab" line src mp root_seen=0 boot_seen=0
+    local -a lines
+    if [[ ! -f "$fstab" ]]; then
+        error "The image has no /etc/fstab"
+        return 0
+    fi
+    mapfile -t lines < "$fstab"
+    for line in "${lines[@]}"; do
+        read -r src mp _ <<< "$line"
+        [[ -n "$src" && "$src" != \#* ]] || continue
+        if [[ "$mp" == / ]]; then
+            root_seen=1
+            check_source "The image's /etc/fstab mounts / from $src" "$(fstab_source "$src")" 2 "$1" \
+                "$PARTUUID_R"
+        elif [[ "$mp" == "$BOOTSRC" ]]; then
+            boot_seen=1
+            check_source "The image's /etc/fstab mounts $BOOTSRC from $src" "$(fstab_source "$src")" 1 \
+                "$2" "$PARTUUID_B"
+        fi
+    done
+    (( root_seen )) || error "The image's /etc/fstab has no line for /"
+    (( boot_seen )) || error "The image's /etc/fstab has no line for $BOOTSRC"
+}
+
+# Check the finished image read-only: its partition table and ids, both filesystems, the boot
+# files, the root= of cmdline.txt, the fstab lines for / and $BOOTSRC and the running kernel's
+# modules. Runs with nothing attached or mounted and leaves nothing so. A failed check logs an
+# ERROR and every check it does not block still runs; returns 1 when any failed.
+verify_image() {
+    local errors="$ERRCOUNT" out rc id kernel boot_dev="" root_dev="" root_up=0 boot_up=0
+    info "Verifying $IMGFILE read-only"
+
+    # sgdisk -v exits 0 whatever it finds, so its report decides; it is logged afterwards, each
+    # line cleaned by run_logged.
+    out="$(sgdisk -v "$IMGFILE" 2>&1)"
+    rc=$?
+    run_logged SGDISK printf '%s\n' "$out"
+    if (( rc != 0 )) || [[ "$out" != *"No problems found"* ]]; then
+        error "sgdisk -v did not report 'No problems found' for $IMGFILE (status $rc)"
+    fi
+
+    # The ids the image keeps from the host, by which its fstab and cmdline.txt may name them.
+    id="$(last_line_of sfdisk --disk-id "$IMGFILE")"
+    [[ "${id,,}" == "${PTUUID,,}" ]] || error "Image $IMGFILE has disk id '$id', not the host's PTUUID $PTUUID"
+    id="$(last_line_of sfdisk --part-uuid "$IMGFILE" 1)"
+    [[ "${id,,}" == "${PARTUUID_B,,}" ]] \
+        || error "Partition 1 of $IMGFILE has PARTUUID '$id', not the host's boot PARTUUID $PARTUUID_B"
+    id="$(last_line_of sfdisk --part-uuid "$IMGFILE" 2)"
+    [[ "${id,,}" == "${PARTUUID_R,,}" ]] \
+        || error "Partition 2 of $IMGFILE has PARTUUID '$id', not the host's root PARTUUID $PARTUUID_R"
+
+    attach_part 1 && boot_dev="$PART_DEV"
+    attach_part 2 && root_dev="$PART_DEV"
+
+    # -n answers no to every repair; no_optimize_extents keeps an extent tree that could merely
+    # be shallower from counting as a problem.
+    if [[ -n "$root_dev" ]]; then
+        run_logged E2FSCK e2fsck -fn -E no_optimize_extents "$root_dev"
+        rc=$?
+        (( rc == 0 )) || error "e2fsck -n on partition 2 of $IMGFILE returned $rc (errors found, or an operational failure)"
+    fi
+    if [[ -n "$boot_dev" ]]; then
+        run_logged FSCK-FAT fsck.fat -n "$boot_dev"
+        rc=$?
+        (( rc == 0 )) || error "fsck.fat -n on partition 1 of $IMGFILE returned $rc (errors found, or an operational failure)"
+    fi
+
+    # Mounted where mntimg mounts. MNTED is set before the mount, because a signal's trap runs as
+    # soon as it returns; umount_safe tests each path first, so a mount that fails is skipped.
+    # noload keeps the kernel from replaying the root filesystem's journal.
+    if [[ -n "$root_dev" ]]; then
+        if mkdir -p "$MNTPATH" && { MNTED=TRUE; mount -o ro,noload,nosuid,nodev,noexec "$root_dev" "$MNTPATH"; }; then
+            root_up=1
+            info "Mounted ROOT read-only at $MNTPATH"
+        else
+            MNTED=FALSE
+            error "Could not mount partition 2 of $IMGFILE read-only at $MNTPATH"
+        fi
+    fi
+    # The read-only root cannot be given a mount point it lacks.
+    if (( root_up )) && [[ -n "$boot_dev" ]]; then
+        if [[ ! -d "$BOOTMNT" ]]; then
+            error "The image has no directory $BOOTSRC to mount its boot partition at"
+        elif mount -o ro,nosuid,nodev,noexec "$boot_dev" "$BOOTMNT"; then
+            boot_up=1
+            info "Mounted BOOT read-only at $BOOTMNT"
+        else
+            error "Could not mount partition 1 of $IMGFILE read-only at $BOOTMNT"
+        fi
+    fi
+
+    if (( boot_up )); then
+        check_boot_files
+        check_cmdline_root "$root_dev"
+    fi
+    if (( root_up )); then
+        check_fstab "$root_dev" "$boot_dev"
+        # Only a WARN: once a kernel update has replaced the running release, its modules are gone
+        # from the host, and the image boots the new kernel instead.
+        kernel="$(uname -r)"
+        [[ -n "$kernel" && -d "$MNTPATH/lib/modules/$kernel" ]] \
+            || warn "The image has no /lib/modules/$kernel for the running kernel"
+    fi
+
+    # Both log an ERROR for what they cannot undo.
+    umount_safe
+    detach_part_loops
+    (( ERRCOUNT == errors )) || return 1
+    info "Image $IMGFILE passed verification"
+}
+
+# =======================================================
+#                  WEEKLY GENERATIONS
+# =======================================================
+# A generation is a weekly copy of the finished image in the image's directory, named
+# BASE.YYYY-MM-DD.img for an image named BASE.img or BASE. Only a regular file that root owns
+# counts as one; nothing else by such a name is ever replaced or removed.
+
+# Print, in name order, each path "$1/$2.YYYY-MM-DD$3" that is a regular file, not a symlink,
+# and that root owns. The glob takes $2 literally, whatever it holds, and nullglob is on for the
+# expansion alone. Logs nothing and never exits, so it is safe inside <(...).
+dated_root_files() {
+    local dir="$1" base="$2" suffix="$3" path owner had_nullglob=0
+    local -a paths
+    shopt -q nullglob && had_nullglob=1
+    shopt -s nullglob
+    paths=("$dir/$base".[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"$suffix")
+    (( had_nullglob )) || shopt -u nullglob
+    for path in "${paths[@]}"; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        owner="$(stat -c '%u' -- "$path")"
+        [[ "$owner" == 0 ]] && printf '%s\n' "$path"
+    done
+    return 0
+}
+
+# Copy $IMGFILE to the generation $1 in directory $2 by way of $1.tmp, after removing the .tmp
+# files that interrupted copies for image name $3 left, and only when $2 has 105% of the image's
+# allocated size free. Returns 1 with an ERROR when a step fails, leaving no $1.tmp behind and
+# nothing half written at $1.
+copy_generation() {
+    local gen="$1" dir="$2" base="$3" tmp="$1.tmp" path avail used step=""
+    local -a unfinished
+
+    # The lock rules out a copy still in progress, so each one is what an interrupted run left.
+    mapfile -t unfinished < <(dated_root_files "$dir" "$base" .img.tmp)
+    for path in "${unfinished[@]}"; do
+        warn "Removing $path, a weekly copy an earlier run left unfinished"
+        rm -f -- "$path" || { error "Could not remove $path; no weekly copy made"; return 1; }
+    done
+
+    # A name still taken holds something other than root's own copy: cp would write through a
+    # symlink there, and mv would replace another user's file.
+    for path in "$gen" "$tmp"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            error "$path exists but is not a regular file that root owns; no weekly copy made"
+            return 1
+        fi
+    done
+
+    # du counts the blocks the sparse image occupies, about what its sparse copy takes too. The
+    # digit limit keeps the arithmetic inside bash's integer range.
+    avail="$(last_line_of df --output=avail -B1 -- "$dir")"
+    read -r used _ <<< "$(du -B1 -- "$IMGFILE")"
+    if [[ ! "$avail" =~ ^[0-9]{1,15}$ || ! "$used" =~ ^[0-9]{1,15}$ ]]; then
+        error "Cannot read the free space in $dir or the space $IMGFILE occupies; no weekly copy made"
+        return 1
+    fi
+    if (( avail * 100 < used * 105 )); then
+        error "No room for a weekly copy: $dir has $avail bytes free, less than 105% of the $used bytes $IMGFILE occupies"
+        return 1
+    fi
+
+    # Synced before the rename and the directory after it, so a crash leaves no copy under its
+    # final name or a whole one. -T keeps mv from moving it into a directory of that name.
+    if ! cp --sparse=always -- "$IMGFILE" "$tmp"; then
+        step="copy $IMGFILE to $tmp"
+    elif ! sync -- "$tmp"; then
+        step="sync $tmp"
+    elif ! mv -T -- "$tmp" "$gen"; then
+        step="rename $tmp to $gen"
+    elif ! sync -- "$dir"; then
+        step="sync $dir"
+    fi
+    if [[ -n "$step" ]]; then
+        rm -f -- "$tmp"
+        error "Could not $step for the weekly copy $gen"
+        return 1
+    fi
+    info "Wrote weekly copy $gen"
+}
+
+# Remove all but the newest $KEEP generations of image name $2 in directory $1, oldest first,
+# with one INFO line each; removes none while KEEP is 0, which turns generations off. Returns 1
+# with an ERROR for each one rm cannot remove.
+prune_generations() {
+    local dir="$1" base="$2" gen rc=0
+    local -a gens
+    mapfile -t gens < <(dated_root_files "$dir" "$base" .img)
+    (( KEEP > 0 && ${#gens[@]} > KEEP )) || return 0
+    for gen in "${gens[@]:0:${#gens[@]}-KEEP}"; do
+        if rm -f -- "$gen"; then
+            info "Removed weekly copy $gen, keeping the newest $KEEP"
+        else
+            error "Could not remove weekly copy $gen"
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# Keep the finished image as the generation $1 and make the oldest generation $2 the image, in
+# directory $3: a hard link gives the image its dated name, then the oldest is renamed over the
+# image's name, so that name never goes missing. The next run brings the recycled image up to date.
+# A backup disk without hard links, such as vfat or exFAT, refuses the link before anything has
+# changed; the image is then copied to the generation as copy_generation does for image name $4,
+# with an INFO, and prune_generations removes the oldest. Returns 1 with an ERROR when a step fails;
+# a run cut off between the link and the rename leaves the image with a second name, which
+# finish_rotation sees and completes.
+recycle_generation() {
+    local gen="$1" oldest="$2" dir="$3" base="$4" out
+    if [[ -e "$gen" || -L "$gen" ]]; then
+        error "$gen exists but is not a regular file that root owns; no weekly copy made"
+        return 1
+    fi
+    if ! out="$(ln -T -- "$IMGFILE" "$gen" 2>&1)"; then
+        info "Could not link $IMGFILE to the weekly copy $gen (${out//$'\n'/ }), as on a disk without hard links; copying it instead"
+        copy_generation "$gen" "$dir" "$base"
+        return
+    fi
+    if ! mv -T -- "$oldest" "$IMGFILE"; then
+        error "Could not rename the oldest weekly copy $oldest to $IMGFILE; the next run finishes the rotation"
+        return 1
+    fi
+    sync -- "$dir"
+    info "Kept the finished image as weekly copy $gen; the oldest, $oldest, is now $IMGFILE, which the next run brings up to date"
+}
+
+# Finish a weekly rotation that a run was cut off in after its link: the image then also has a
+# generation's name, and the next copy would write into that generation through it. Renames the
+# oldest other generation over the image's name, with a WARN. err_exits 75 when the image has a
+# second name that is no generation of it, or more than two, and 1 when no other generation can
+# take its place or the rename fails.
+finish_rotation() {
+    local links inode dir="${IMGFILE%/*}" base path linked="" other=""
+    local -a gens
+    links="$(stat -c %h -- "$IMGFILE")"
+    [[ "$links" =~ ^[0-9]+$ ]] || err_exit "Cannot read the link count of $IMGFILE"
+    (( links > 1 )) || return 0
+    base="${IMGFILE##*/}"
+    base="${base%.img}"
+    inode="$(stat -c %i -- "$IMGFILE")"
+    mapfile -t gens < <(dated_root_files "$dir" "$base" .img)
+    for path in "${gens[@]}"; do
+        if [[ "$(stat -c %i -- "$path")" == "$inode" ]]; then
+            linked="$path"
+        elif [[ -z "$other" ]]; then
+            other="$path"
+        fi
+    done
+    if [[ -z "$linked" ]] || (( links > 2 )); then
+        err_exit "$IMGFILE has $links names, and a backup through it would also change the other files of that name; remove the other links, then run again" 75
+    fi
+    [[ -n "$other" ]] \
+        || err_exit "$IMGFILE is also the weekly copy $linked, and no other weekly copy can take its place; copy $IMGFILE to a new name, rename that over it, then run again"
+    warn "An earlier run stopped while it rotated the weekly copies; finishing it: $other becomes $IMGFILE"
+    mv -T -- "$other" "$IMGFILE" || err_exit "Could not rename $other to $IMGFILE"
+    sync -- "$dir"
+}
+
+# Keep the finished image as a generation named for $TODAY when it has none or the newest is 7
+# or more days old, then remove all but the newest $KEEP, whether that succeeded or not. While
+# fewer than $KEEP exist the image is copied; from then on recycle_generation renames the oldest to
+# be the image. A newest one dated after $TODAY, as a wrong clock leaves, fails the step. Runs after
+# verify_image, with nothing mounted or attached. Returns 1 when a step failed; each failure logs
+# an ERROR, so the run withholds its success line.
+rotate_generations() {
+    local dir="${IMGFILE%/*}" base cutoff newest="" newest_date="" rc=0
+    local -a gens
+    base="${IMGFILE##*/}"
+    base="${base%.img}"
+    [[ -n "$TODAY" ]] || TODAY="$(date +%F)"
+    # -u does the arithmetic on calendar dates, where no daylight-saving change can shift it.
+    if [[ ! "$TODAY" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || ! cutoff="$(date -u -d "$TODAY -7 days" +%F)"; then
+        error "Cannot tell the date 7 days before '$TODAY'; no weekly copy made or removed"
+        return 1
+    fi
+
+    # The glob sorts by name, which for one BASE is date order. ISO dates compare as strings, so
+    # a copy falls due 7 days after the newest, and a second run on the same day never copies.
+    mapfile -t gens < <(dated_root_files "$dir" "$base" .img)
+    if (( ${#gens[@]} )); then
+        newest="${gens[-1]}"
+        newest_date="${newest#"$dir/$base."}"
+        newest_date="${newest_date%.img}"
+    fi
+    # Otherwise a copy dated in the future would hold off copies until 7 days after its date.
+    if [[ -n "$newest" && "$newest_date" > "$TODAY" ]]; then
+        error "Weekly copy $newest is dated after today, $TODAY, so no weekly copy is made while it is the newest; check the clock, then rename or remove it"
+        rc=1
+    elif [[ -n "$newest" && "$newest_date" > "$cutoff" ]]; then
+        info "No weekly copy due: the newest, $newest, is less than 7 days old"
+    elif (( ${#gens[@]} >= KEEP )); then
+        recycle_generation "$dir/$base.$TODAY.img" "${gens[0]}" "$dir" "$base" || rc=1
+    else
+        copy_generation "$dir/$base.$TODAY.img" "$dir" "$base" || rc=1
+    fi
+    prune_generations "$dir" "$base" || rc=1
+    return "$rc"
+}
+
+# =======================================================
+#                      RUN SUMMARY
+# =======================================================
+
+# Print the size at the start of the last line that command "$@" prints, a du or df figure in
+# whole MB, without its M; '-' when that is no number. Logs nothing and never exits, so it is safe
+# inside $(...).
+mb_reading() {
+    local value
+    value="$(last_line_of "$@")"
+    value="${value%%[[:space:]]*}"
+    value="${value%M}"
+    [[ "$value" =~ ^[0-9]{1,15}$ ]] || value=-
+    printf '%s' "$value"
+}
+
+# Print the whole MB free in the filesystem mounted at $1, root's reserved blocks included, as
+# fs_info and the grow count them: df's size less its used. Prints '-' when df gives no numbers.
+free_mb_of() {
+    local size used
+    read -r size used <<< "$(last_line_of df --output=size,used -B1 -- "$1")"
+    if [[ "$size" =~ ^[0-9]{1,15}$ && "$used" =~ ^[0-9]{1,15}$ ]] && (( size >= used )); then
+        printf '%s' $(( (size - used) / ONEMB ))
+    else
+        printf '%s' -
+    fi
+}
+
+# Set ALLOC_MB and APPARENT_MB to the MB the image occupies on its disk and spans as a file, or
+# '-' for one that cannot be read. main calls it before the weekly rotation, which on a recycle
+# night renames the finished image away and the oldest weekly copy to its name.
+measure_image() {
+    ALLOC_MB="$(mb_reading du -BM -- "$IMGFILE")"
+    APPARENT_MB="$(mb_reading du -BM --apparent-size -- "$IMGFILE")"
+}
+
+# Log the INFO line "Run summary: KEY=VALUE ...": the seconds the run took, the seconds of the
+# steps given as $1 to $3 (grow, verify, generation) and of the copy and the trim, and in MB what
+# a grow added, what the rsync left free in the image's root filesystem, what fstrim gave back,
+# what the image this run backed up occupies and spans, as measure_image read them, and what its
+# directory's disk has free now, then the seconds filesystems stayed frozen for --freeze-copy and
+# the files it copied unfrozen though they may be in use. A value that cannot be read shows as '-'.
+log_run_summary() {
+    local dir="${IMGFILE%/*}" disk_free
+    disk_free="$(mb_reading df --output=avail -BM -- "${dir:-/}")"
+    info "Run summary: total_s=$SECONDS grow_s=$1 rsync_s=$RSYNC_S trim_s=$TRIM_S verify_s=$2" \
+        "generation_s=$3 grown_mb=$GROWN_MB free_mb=$FREE_MB trimmed_mb=$TRIMMED_MB alloc_mb=$ALLOC_MB" \
+        "apparent_mb=$APPARENT_MB disk_free_mb=$disk_free freeze_s=$FREEZE_S unfrozen=$UNFROZEN"
+}
+
+# =======================================================
+#                      MAIN LOGIC
+# =======================================================
+
+# Run one backup end to end, from option parsing to the success gate, in the order of the
+# calls below, or with --verify check the image read-only and stop. Exits 0 for -h or --version;
+# 64 on a usage error or -i naming an existing image; 75 without the lock, on a refused tool set,
+# host or target, or without a private run directory; 128+n on a signal; 1 through err_exit or an
+# error gate; otherwise returns the status of the success line's log write.
+main() {
+    local mark grow_s verify_s generation_s=0
+    # Every file and directory the run creates is root's alone unless made with an explicit
+    # mode: the mount point, the .partial that -i builds the image in, the weekly copies, the
+    # rsync file list, and the lock file when it makes it. log() gives a new log its own mode.
+    umask 077
+    parse_args "$@"
+    require_root
+    take_lock
+
+    # Set only once the lock is held: a copy that loses the lock must never run cleanup,
+    # which would unmount and detach the running copy's image. From here on every exit,
+    # err_exit and INT, TERM or HUP included, tears down through cleanup.
+    trap cleanup EXIT
+    trap 'on_signal INT 2' INT
+    trap 'on_signal TERM 15' TERM
+    trap 'on_signal HUP 1' HUP
+
+    # Lower the run's CPU and I/O priority, which every command it starts inherits, so the copy
+    # yields to the host's own work. ionice takes the lowest best-effort level rather than the
+    # idle class, which a busy disk could starve. Both are optional: neither is in require_tools,
+    # and a failure is discarded unlogged.
+    renice -n 10 -p "$$" > /dev/null 2>&1
+    ionice -c 2 -n 7 -p "$$" > /dev/null 2>&1
+
+    require_tools
+    detect_host
+    preflight_target
+    preflight_freeze
+    prepare_rundir
+
+    release_stale_mounts || err_exit "Could not release what an earlier run left mounted or attached; refusing to touch $IMGFILE"
+
+    # --verify checks the image as it stands: nothing secures, copies or changes it, and no
+    # summary is logged.
+    if [[ "$VERIFY" == "TRUE" ]]; then
+        [[ ! -e "$IMGFILE.inprogress" ]]             || warn "$IMGFILE.inprogress shows that a backup into the image stopped before it finished; the image may be partly updated"
+        verify_image
+        (( ERRCOUNT == 0 )) || err_exit "Verify completed with $ERRCOUNT error(s)"
+        success "Verify finished successfully"
+        return
+    fi
+
+    # Only -i creates, and preflight_target has proven the image absent; without -i it has
+    # proven an image of this host present. A weekly rotation an earlier run was cut off in is
+    # finished first, so the image is a file of its own, which becomes root's alone before it is
+    # attached.
+    if [[ "$CREATE" == "TRUE" ]]; then
+        create_initial_image
+    else
+        finish_rotation
+        secure_image
+    fi
+
+    # Mark the run, grow the image if it is short of room, run the backup and check the image
+    # read-only, each step timed by $SECONDS for the run summary. A failed check logs an ERROR,
+    # which the gates below act on, and keeps the marker for the next run.
+    start_marker
+    mark=$SECONDS; size_image; grow_s=$((SECONDS - mark))
+    backup
+    mark=$SECONDS; verify_image; verify_s=$((SECONDS - mark))
+    # A refused grow changed nothing, so it alone does not make the next run recover.
+    (( ERRCOUNT > SIZE_ERRORS )) || end_marker
+    # Before the rotation, so the run summary's sizes are the image this run backed up.
+    measure_image
+
+    # Only an image that a run finished and verified without an error is copied. A failed step
+    # of the rotation logs an ERROR, so the gate below withholds the success line.
+    if (( ERRCOUNT == 0 && KEEP > 0 )); then
+        mark=$SECONDS; rotate_generations; generation_s=$((SECONDS - mark))
+    fi
+
+    # On every run that gets this far, a failed one included.
+    log_run_summary "$grow_s" "$verify_s" "$generation_s"
+
+    # Last statement in main, so every err_exit above is reached first. A monitor can alert on
+    # the absence of this exact line; emitting it before the grow or the copy finished would log a
+    # half-updated image as a successful run. A run that logged an error but
+    # kept going -- an unmount that would not release, an image that failed verification -- is not
+    # a backup anyone can restore, so it withholds the line and lets that alert fire.
+    (( ERRCOUNT == 0 )) || err_exit "Backup completed with $ERRCOUNT error(s); withholding the success line"
+
+    success "Backup finished successfully"
+}
+
+# Run main only when the file is executed: `return` succeeds only in a sourced file.
+# Comparing ${BASH_SOURCE[0]} with $0 would not do: for a script bash finds on PATH,
+# BASH_SOURCE holds the full path while $0 keeps the bare name.
+if ! (return 0 2>/dev/null); then
+    main "$@"
+fi

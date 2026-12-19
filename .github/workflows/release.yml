@@ -1,0 +1,228 @@
+# Turns a pushed vX.Y.Z tag into a draft release: checks the signed tag and the changelog, runs
+# the tests at the tag and drafts the release with its changelog section, for the maintainer to
+# publish. Publishing starts an audit; a manual run rehearses the draft steps without a tag.
+# Actions are pinned to commit SHAs; Dependabot proposes updates.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+    outputs:
+      tag_object: ${{ steps.gate.outputs.tag_object }}
+      commit: ${{ steps.gate.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # origin/main for the ancestry check and every tag for release-meta. release-gate
+          # reads the tag itself from the API, which shows what GitHub holds.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag through the GitHub API
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/release-gate tag "$TAG" >> "$GITHUB_OUTPUT"
+      - name: Check the version, changelog and tags
+        run: git tag --list 'v*' | tools/release-meta check --release "$TAG"
+
+  # The standard's ci.yml is not called here: its behaviour on a tag push cannot be rehearsed, so
+  # this job runs the same test stage itself.
+  tests:
+    if: github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: .github/standard/bin/run-stage test
+
+  draft:
+    if: github.event_name == 'push'
+    needs: [verify, tests]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-draft
+      cancel-in-progress: false
+    env:
+      TAG: ${{ github.ref_name }}
+      TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
+      COMMIT: ${{ needs.verify.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse a tag that has a release already
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The list holds drafts too, since the token can push, and any failure stops the job.
+          if ! ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .id')"; then
+            echo "::error::Cannot list the releases of $GH_REPO."
+            exit 1
+          fi
+          if [[ -n "$ids" ]]; then
+            echo "::error::A release of $TAG exists already, as a draft or published: id ${ids//$'\n'/, }."
+            exit 1
+          fi
+      - name: Write the release notes
+        run: |
+          {
+            tools/release-meta notes "${TAG#v}"
+            printf '\nSigned tag object %s on commit %s.\n' "$TAG_OBJECT" "$COMMIT"
+          } > "$RUNNER_TEMP/notes.md"
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The tag may have been deleted and pushed again since the verify job read it.
+          object="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)"
+          if [[ "$object" != "$TAG_OBJECT" ]]; then
+            echo "::error::refs/tags/$TAG names $object now, not the tag object $TAG_OBJECT that the verify job checked."
+            exit 1
+          fi
+          gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          state="$(gh release view "$TAG" --json tagName,isDraft --jq '"\(.tagName) \(.isDraft)"')"
+          if [[ "$state" != "$TAG true" ]]; then
+            echo "::error::The release read back for $TAG is '$state', not a draft of $TAG."
+            exit 1
+          fi
+          echo "::notice::Draft release $TAG is ready: review it under Releases, then publish it."
+
+  audit:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+      FIX: >-
+        If a line above names an API error (cannot read ...), a gpgverify_ reason or a release
+        that is not immutable yet, run this job again. If it fails again, follow the Releasing
+        section of CONTRIBUTING.md: mark this release as a pre-release and publish a patch
+        release.
+    steps:
+      # The default ref of a release event is the release's tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag and the published release through the GitHub API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! tools/release-gate published "$TAG"; then
+            echo "::error::The audit of the published release $TAG failed. $FIX"
+            exit 1
+          fi
+      - name: Check the version, changelog and tags
+        run: |
+          # Only the tags the release contains count, so a later release tag cannot fail it.
+          if ! git tag --list 'v*' --merged "$TAG" | tools/release-meta check --release "$TAG"; then
+            echo "::error::The audit of the version and changelog of $TAG failed. $FIX"
+            exit 1
+          fi
+
+  rehearsal:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      NAME: rehearsal-${{ github.run_id }}
+    steps:
+      - name: Rehearse the draft job's gh calls on a draft release without a tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The release list the draft job reads, narrowed to those for the tag name NAME.
+          releases() {
+            gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.NAME) | .id'
+          }
+          before="$(releases)"
+          if [[ -n "$before" ]]; then
+            echo "::error::A release for the tag name $NAME exists before the rehearsal."
+            exit 1
+          fi
+          # --verify-tag refuses a tag that does not exist before it creates anything.
+          if out="$(gh release create "$NAME" --verify-tag --draft --title "$NAME" --notes "Never created." 2>&1)"; then
+            echo "::error::--verify-tag accepted $NAME, which has no tag."
+            exit 1
+          elif [[ "$out" != *"aborting due to --verify-tag flag"* ]]; then
+            echo "::error::--verify-tag failed for another reason than the missing tag: $out"
+            exit 1
+          fi
+          # A draft for a tag that does not exist creates no tag until it is published.
+          gh release create "$NAME" --draft --target "$GITHUB_SHA" --title "$NAME" \
+            --notes "A rehearsal of the release workflow, deleted at once."
+          # GitHub's release list can trail the write by a few seconds, so read it up to ten
+          # times, 3 s apart, before calling the draft missing.
+          listed=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            listed="$(releases)" || listed=""
+            [[ -n "$listed" ]] && break
+            sleep 3
+          done
+          state="$(gh release view "$NAME" --json tagName,isDraft --jq '"\(.tagName) \(.isDraft)"')" \
+            || state=unreadable
+          gh release delete "$NAME" --yes
+          if [[ -z "$listed" ]]; then
+            echo "::error::The release list does not show the draft $NAME after 30 seconds, so the draft job could miss a draft."
+            exit 1
+          fi
+          if [[ "$state" != "$NAME true" ]]; then
+            echo "::error::The rehearsal release read back as '$state', not a draft for the tag name $NAME."
+            exit 1
+          fi
+          echo "::notice::--verify-tag refused the missing tag $NAME; a draft release for it was created, listed, read back and deleted."
+      - name: Delete any draft the rehearsal left, and check that it left no tag
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          left="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.NAME) | .id')"
+          if [[ -n "$left" ]]; then
+            gh release delete "$NAME" --yes
+            echo "::error::The rehearsal left a release for the tag name $NAME; it is now deleted."
+            exit 1
+          fi
+          if found="$(gh api "repos/$GH_REPO/git/ref/tags/$NAME" 2>&1)"; then
+            echo "::error::The rehearsal left a tag $NAME; delete it by hand."
+            exit 1
+          elif [[ "$found" != *"(HTTP 404)"* ]]; then
+            echo "::error::Cannot check for a tag $NAME: $found"
+            exit 1
+          fi
+          echo "::notice::The repository holds no release and no tag for $NAME."

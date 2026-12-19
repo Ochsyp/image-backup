@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to this project are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version is a signed tag
+`vX.Y.Z` with a published GitHub release; `CONTRIBUTING.md` describes how one is made.
+
+Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history.md) lists them.
+
+## [Unreleased]
+
+## [3.2.0] - 2026-12-17
+
+The first public release, under the MIT licence. The script works as in 3.1.0; the documents are
+new.
+
+### Added
+
+- `LICENSE`: the MIT licence.
+- Pages under `docs/` for install, update, roll back and removal, the image and its weekly copies,
+  the checks, `--freeze-copy`, the log and exit status, and the tests.
+- A restore from the backup disk alone, for a host that no longer runs.
+- CI's system stage runs seven nights on one image on Debian bookworm's real disk tools, from the
+  first weekly copy to a killed run and its recovery.
+
+### Changed
+
+- The README, CONTRIBUTING and SECURITY are shorter and plainer, with tables, lists and diagrams.
+- Repository standard 2.2.2, for a public repository.
+
+[Unreleased]: https://github.com/Ochsyp/image-backup/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/Ochsyp/image-backup/releases/tag/v3.2.0

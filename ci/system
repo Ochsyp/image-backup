@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# ci/system of image-backup (the repository standard's ci/ interface): the suites in
+# tests/container on the real disk tools of Debian bookworm, the base of Raspberry Pi OS 12,
+# because stubs cannot show what those tools do. The image comes from ci/bookworm and is run by its ID, four
+# times: files.bats with the default privileges, then integration.bats, wholerun.bats and
+# nights.bats privileged so that they can attach loop devices. wholerun.bats and nights.bats
+# change the container's own files, so each gets a fresh container. No run has a network, and each sees the checkout and bats
+# read-only. Exit 0 means every test of every run passed, with none skipped. It needs git, curl
+# and docker.
+
+# Run image $1 on suite $2, with the extra docker options $3 and after, and save its TAP stream
+# in $WORK/$2.tap. The checkout and the pinned bats are read-only; the scratch folder on the
+# runner's disk is /work, where the tests build their images. No --device option or /dev bind is
+# given; a privileged run still sees the host's device nodes, as any privileged container does.
+run_suite() {
+    local image="$1" suite="$2" rc
+    shift 2
+    mkdir -p "$WORK/scratch-$suite"
+    docker run --rm --network none "$@" \
+        --volume "$PWD:/src:ro" --volume "$TOOLS:$TOOLS:ro" \
+        --volume "$WORK/scratch-$suite:/work" --env TMPDIR=/work \
+        "$image" "$TOOLS/bin/bats" --tap "tests/container/$suite.bats" \
+        | tee "$WORK/$suite.tap" || rc=$?
+    return "${rc:-0}"
+}
+
+main() {
+    set -euo pipefail
+    local bin iidfile image failed=0
+    cd "$(dirname "${BASH_SOURCE[0]}")/.."
+    WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/system.XXXXXX")"
+    # install-tools puts bats below one folder and prints its bin/; the container gets that
+    # whole folder at the same path, so the launcher in bin/ finds bats there.
+    bin="$(.github/standard/bin/install-tools bats)"
+    TOOLS="${bin%/bin}"
+    iidfile="$WORK/image.id"
+    docker build --quiet --iidfile "$iidfile" ci/bookworm
+    image="$(< "$iidfile")"
+
+    run_suite "$image" files || failed=1
+    run_suite "$image" integration --privileged || failed=1
+    run_suite "$image" wholerun --privileged || failed=1
+    run_suite "$image" nights --privileged || failed=1
+    .github/standard/bin/no-skips "$WORK/files.tap" "$WORK/integration.tap" "$WORK/wholerun.tap" \
+        "$WORK/nights.tap" || failed=1
+    if (( failed )); then
+        printf 'ci/system: a container suite failed; its TAP output is in %s\n' "$WORK" >&2
+        return 1
+    fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

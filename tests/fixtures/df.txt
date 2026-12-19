@@ -1,0 +1,2 @@
+Filesystem     1K-blocks     Used Available Use% Mounted on
+/dev/nvme0n1p2 122000000 31457280 84442720  28% /

@@ -1,0 +1,2 @@
+rsync: [sender] read errors mapping "/var/lib/app/data.db": Input/output error (5)
+rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1338) [sender=3.2.7]

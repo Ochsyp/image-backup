@@ -1,0 +1,281 @@
+#!/bin/bash
+# -------------------------------------------------------
+# Release tag and release checks
+#
+# tag vX.Y.Z checks through the GitHub API that the tag is annotated, signed with a key
+# GitHub verifies and worded for its release, and that its commit is on origin/main in this
+# clone; prints tag_object= and commit= for CI. published vX.Y.Z also checks the published
+# release. Exits 1 after one stderr line per problem, 64 on a usage error.
+# -------------------------------------------------------
+
+# =======================================================
+#                    GLOBAL SETTINGS
+# =======================================================
+# X.Y.Z without leading zeros, as tools/release-meta reads it.
+SEMVER='(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
+# A git object id as the API writes it, SHA-1 or SHA-256.
+SHA_RE='^[0-9a-f]{40}([0-9a-f]{24})?$'
+# OWNER/REPO, the form of GITHUB_REPOSITORY.
+REPO_RE='^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$'
+MODE=""
+TAG=""
+REPO=""
+# The tag object refs/tags/TAG names and its commit, once the API has named them.
+TAG_OBJECT=""
+COMMIT=""
+PROBLEMS=0
+# The output of the last api_get, one field per line, and gh's last stderr line on failure.
+API_LINES=()
+API_ERROR=""
+
+# =======================================================
+#                       REPORTING
+# =======================================================
+
+# Print "release-gate: " and the text as one line to stderr, prefixed "::error::" when
+# GITHUB_ACTIONS is true so that the Actions log shows it as an error. A carriage return
+# in the text prints as \r.
+report() {
+    local line="release-gate: $*"
+    line="${line//$'\r'/\\r}"
+    [[ "${GITHUB_ACTIONS:-}" == true ]] && line="::error::$line"
+    printf '%s\n' "$line" >&2
+}
+
+# Report a problem and count it; main exits 1 once every check that can run has run.
+problem() {
+    report "$*"
+    PROBLEMS=$((PROBLEMS + 1))
+}
+
+# Print a warning the way report prints a problem, prefixed "::warning::" instead under
+# GITHUB_ACTIONS=true. A warning leaves the exit status alone.
+warning() {
+    local line="release-gate: $*"
+    line="${line//$'\r'/\\r}"
+    [[ "${GITHUB_ACTIONS:-}" == true ]] && line="::warning::$line"
+    printf '%s\n' "$line" >&2
+}
+
+# Print the usage text to stdout and return; the caller picks the stream and the exit
+# status.
+usage() {
+    echo "Usage: $0 tag vX.Y.Z"
+    echo "       $0 published vX.Y.Z"
+    echo "tag checks release tag vX.Y.Z of the repository GITHUB_REPOSITORY names, through the"
+    echo "GitHub API, and that its commit is on origin/main in the clone in the current directory."
+    echo "published also checks the release published for vX.Y.Z. Both run gh api."
+}
+
+# Report $1, print the usage text to stderr and exit 64. Never returns.
+usage_error() {
+    report "$1"
+    usage >&2
+    exit 64
+}
+
+# =======================================================
+#                     PARSE CMDLINE
+# =======================================================
+
+# Parse "tag vX.Y.Z" or "published vX.Y.Z" and set MODE and TAG. Exits 64 through
+# usage_error on a missing or unknown mode, a missing or malformed tag, or a further
+# argument.
+parse_args() {
+    (( $# )) || usage_error "no mode given"
+    case "$1" in
+        tag|published) MODE="$1" ;;
+        *) usage_error "unknown mode: $1" ;;
+    esac
+    [[ -n "${2-}" ]] || usage_error "$MODE requires a tag vX.Y.Z"
+    [[ "$2" =~ ^v${SEMVER}$ ]] || usage_error "$MODE takes a tag vX.Y.Z, not $2"
+    TAG="$2"
+    (( $# == 2 )) || usage_error "unexpected argument: $3"
+}
+
+# =======================================================
+#                      GITHUB API
+# =======================================================
+
+# Set REPO from GITHUB_REPOSITORY. Reports one that is unset or not OWNER/REPO and returns 1
+# then, since every API path needs it.
+read_repo() {
+    REPO="${GITHUB_REPOSITORY:-}"
+    if [[ -z "$REPO" ]]; then
+        problem "GITHUB_REPOSITORY is not set; it names the repository as OWNER/REPO"
+        return 1
+    fi
+    if [[ ! "$REPO" =~ $REPO_RE ]]; then
+        problem "GITHUB_REPOSITORY is not OWNER/REPO: $REPO"
+        return 1
+    fi
+}
+
+# Run "gh api ENDPOINT --jq FIELDS" and set API_LINES to its output: one line per path in
+# the comma-separated FIELDS, a string as it is and null as an empty line, so only the last
+# field may span lines. Returns 1 with API_ERROR set to gh's last stderr line when gh fails;
+# gh ends that line with "(HTTP 404)" when the API has nothing at ENDPOINT.
+api_get() {
+    local err_file output line rc=0
+    API_LINES=()
+    API_ERROR=""
+    if ! err_file="$(mktemp)"; then
+        API_ERROR="cannot create a temporary file for the errors of gh"
+        return 1
+    fi
+    output="$(gh api "$1" --jq "$2" 2> "$err_file")" || rc=$?
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -n "$line" ]] && API_ERROR="$line"
+    done < "$err_file"
+    rm -f "$err_file"
+    if (( rc != 0 )); then
+        [[ -n "$API_ERROR" ]] || API_ERROR="gh exited with status $rc"
+        return 1
+    fi
+    mapfile -t API_LINES <<< "$output"
+}
+
+# Print what the maintainer must fix when GitHub gives verification reason $1 for a tag.
+signature_fix() {
+    case "$1" in
+        unknown_key)
+            echo "add the release-signing public key to the maintainer's GitHub account as a signing key (Settings, SSH and GPG keys)" ;;
+        unsigned)
+            echo "sign the release tag with tools/release-tag" ;;
+        no_user|unverified_email|bad_email)
+            echo "make the tagger email a verified email address of the GitHub account that holds the signing key" ;;
+        gpgverify_error|gpgverify_unavailable)
+            echo "GitHub could not run the verification; run this check again later" ;;
+        *)
+            echo "sign with the key that the maintainer's GitHub account holds as a signing key" ;;
+    esac
+}
+
+# =======================================================
+#                        CHECKS
+# =======================================================
+
+# Read refs/tags/TAG through the API and set TAG_OBJECT to the tag object it names. Reports
+# a tag GitHub does not have, a lightweight tag and a ref to any other object, and returns 1
+# then, since the other tag checks need the tag object.
+check_ref() {
+    local type sha
+    if ! api_get "repos/$REPO/git/ref/tags/$TAG" '.object.type, .object.sha'; then
+        if [[ "$API_ERROR" == *"(HTTP 404)"* ]]; then
+            problem "$REPO has no tag $TAG on GitHub"
+        else
+            problem "cannot read refs/tags/$TAG of $REPO: $API_ERROR"
+        fi
+        return 1
+    fi
+    type="${API_LINES[0]-}"
+    sha="${API_LINES[1]-}"
+    if [[ "$type" == commit ]]; then
+        problem "$TAG is a lightweight tag on commit $sha; a release tag is an annotated tag that tools/release-tag signs"
+        return 1
+    fi
+    if [[ "$type" != tag || ! "$sha" =~ $SHA_RE ]]; then
+        problem "refs/tags/$TAG names a ${type:-missing} object '$sha', not a tag object"
+        return 1
+    fi
+    TAG_OBJECT="$sha"
+}
+
+# Read the tag object TAG_OBJECT and set COMMIT to the commit it points at. Reports a tag
+# object named other than TAG, one that points at anything but a commit, a message whose
+# first line is not "image-backup TAG" and a signature GitHub does not verify. Returns 1,
+# having reported it, when the object cannot be read.
+check_tag_object() {
+    local name type sha verified reason subject
+    if ! api_get "repos/$REPO/git/tags/$TAG_OBJECT" \
+        '.tag, .object.type, .object.sha, .verification.verified, .verification.reason, .message'; then
+        problem "cannot read tag object $TAG_OBJECT of $TAG: $API_ERROR"
+        return 1
+    fi
+    name="${API_LINES[0]-}"
+    type="${API_LINES[1]-}"
+    sha="${API_LINES[2]-}"
+    verified="${API_LINES[3]-}"
+    reason="${API_LINES[4]-}"
+    subject="${API_LINES[5]-}"
+    [[ "$name" == "$TAG" ]] || problem "tag object $TAG_OBJECT is named '$name', not $TAG"
+    if [[ "$type" == commit && "$sha" =~ $SHA_RE ]]; then
+        COMMIT="$sha"
+    else
+        problem "tag $TAG points at a ${type:-missing} object '$sha', not a commit"
+    fi
+    if [[ "$subject" != "image-backup $TAG" ]]; then
+        problem "the message of tag $TAG starts '$subject', not 'image-backup $TAG'"
+    fi
+    if [[ "$verified" != true ]]; then
+        problem "GitHub does not verify the signature of tag $TAG (reason: ${reason:-none}): $(signature_fix "$reason")"
+    fi
+}
+
+# Report a COMMIT other than GITHUB_SHA, the commit the workflow runs at, when both are set.
+check_github_sha() {
+    [[ -n "$COMMIT" && -n "${GITHUB_SHA:-}" ]] || return 0
+    if [[ "$COMMIT" != "$GITHUB_SHA" ]]; then
+        problem "tag $TAG points at commit $COMMIT, but the workflow runs at GITHUB_SHA $GITHUB_SHA"
+    fi
+}
+
+# Report a COMMIT that is not an ancestor of origin/main in the clone in the current
+# directory, or that git cannot check there: merge-base exits 1 for "not an ancestor" and
+# higher for an unknown commit or ref.
+check_on_main() {
+    local rc=0
+    [[ -n "$COMMIT" ]] || return 0
+    git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main 2> /dev/null || rc=$?
+    case "$rc" in
+        0) ;;
+        1) problem "commit $COMMIT of tag $TAG is not on origin/main; tag the merge commit of the release pull request" ;;
+        *) problem "cannot check that commit $COMMIT of tag $TAG is on origin/main: this clone lacks the commit or origin/main" ;;
+    esac
+}
+
+# Read the release published for TAG and report one that is missing, still a draft, for
+# another tag or not immutable. A pre-release gets a warning only.
+check_release() {
+    local name draft prerelease immutable
+    if ! api_get "repos/$REPO/releases/tags/$TAG" '.tag_name, .draft, .prerelease, .immutable'; then
+        if [[ "$API_ERROR" == *"(HTTP 404)"* ]]; then
+            problem "$REPO has no published release for $TAG"
+        else
+            problem "cannot read the release of $TAG: $API_ERROR"
+        fi
+        return 1
+    fi
+    name="${API_LINES[0]-}"
+    draft="${API_LINES[1]-}"
+    prerelease="${API_LINES[2]-}"
+    immutable="${API_LINES[3]-}"
+    [[ "$name" == "$TAG" ]] || problem "the release read for $TAG is for tag '$name'"
+    [[ "$draft" == false ]] || problem "the release of $TAG is a draft"
+    if [[ "$immutable" != true ]]; then
+        problem "the release of $TAG is not immutable; turn on immutable releases under Settings, General, Releases"
+    fi
+    [[ "$prerelease" != true ]] || warning "the release of $TAG is marked as a pre-release"
+}
+
+# =======================================================
+#                      MAIN LOGIC
+# =======================================================
+
+# Run the tag checks, which stop at an API read that fails, then in published mode the
+# release check. Exits 1 if any check reported a problem; otherwise prints the tag_object=
+# and commit= lines, in the form $GITHUB_OUTPUT takes, and returns 0.
+main() {
+    parse_args "$@"
+    read_repo || exit 1
+    if check_ref && check_tag_object; then
+        check_github_sha
+        check_on_main
+    fi
+    [[ "$MODE" == published ]] && check_release
+    (( PROBLEMS == 0 )) || exit 1
+    printf 'tag_object=%s\ncommit=%s\n' "$TAG_OBJECT" "$COMMIT"
+}
+
+main "$@"

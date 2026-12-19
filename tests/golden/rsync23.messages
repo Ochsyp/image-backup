@@ -1,0 +1,35 @@
+[INFO]  [TS] Tool versions: rsync  version 3.2.7  protocol version 31; e2fsck 1.47.0 (5-Feb-2023); GPT fdisk (sgdisk) version 1.0.9; sfdisk from util-linux 2.38.1
+[INFO]  [TS] Checking the size of <TMP>/pi.img
+[INFO]  [TS] Created read-write loop device /dev/loop0 for partition 2
+[INFO]  [TS] The copy will write up to 1 MB into <TMP>/pi.img (measured in <S> s)
+[INFO]  [TS] Loop device /dev/loop0 removed
+[INFO]  [TS] Starting backup to <TMP>/pi.img
+[INFO]  [TS] Created read-write loop device /dev/loop0 for partition 1
+[INFO]  [TS] Created read-write loop device /dev/loop1 for partition 2
+[INFO]  [TS] [FSCK-FAT] fsck.fat 4.2 (2021-01-31)
+[INFO]  [TS] [FSCK-FAT] /dev/loop0: 41 files, 20000/130812 clusters
+[INFO]  [TS] Mounted ROOT at <TMP>/run/mnt
+[INFO]  [TS] Mounted BOOT at <TMP>/run/mnt/boot/firmware
+[INFO]  [TS] [RSYNC] Number of files: 1,206 (reg: 1,024, dir: 170, link: 12)
+[INFO]  [TS] [RSYNC] Number of created files: 1 (reg: 1)
+[INFO]  [TS] [RSYNC] Number of deleted files: 0
+[INFO]  [TS] [RSYNC] Number of regular files transferred: 3
+[INFO]  [TS] [RSYNC] Total file size: 3,912,447,018 bytes
+[INFO]  [TS] [RSYNC] Total transferred file size: 9,904 bytes
+[INFO]  [TS] [RSYNC] Literal data: 9,904 bytes
+[INFO]  [TS] [RSYNC] Matched data: 0 bytes
+[INFO]  [TS] [RSYNC] File list size: 35,120
+[INFO]  [TS] [RSYNC] File list generation time: 0.003 seconds
+[INFO]  [TS] [RSYNC] File list transfer time: 0.000 seconds
+[INFO]  [TS] [RSYNC] Total bytes sent: 48,213
+[INFO]  [TS] [RSYNC] Total bytes received: 1,262
+[INFO]  [TS] [RSYNC] sent 48,213 bytes  received 1,262 bytes  98,950.00 bytes/sec
+[INFO]  [TS] [RSYNC] total size is 3,912,447,018  speedup is 79,079.27
+[WARN]  [TS] [RSYNC] rsync: [sender] read errors mapping "/var/lib/app/data.db": Input/output error (5)
+[WARN]  [TS] [RSYNC] rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1338) [sender=3.2.7]
+[ERROR] [TS] Rsync backup failed (exit 23)
+[INFO]  [TS] Unmounted BOOT
+[INFO]  [TS] Unmounted ROOT
+[INFO]  [TS] Unmounted image and cleaned mount points
+[INFO]  [TS] Loop device /dev/loop0 removed
+[INFO]  [TS] Loop device /dev/loop1 removed
