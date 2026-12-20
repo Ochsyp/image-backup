@@ -21,8 +21,7 @@ go to `/var/log/image-backup.log`:
 - **Tags.** Output of the tools it runs carries a tag such as `[RSYNC]`, `[RSYNC-BOOT]`,
   `[SFDISK]`, `[E2FSCK]`, `[FSCK-FAT]`, `[RESIZE2FS]` or `[FSTRIM]`. `[FSCK-FAT]` tags the output
   of both the repair of the image's boot filesystem in each backup and its check in the
-  verification. A repair that exits 1 also logs a `WARN`
-  ([Repairing the boot filesystem](checks.md#repairing-the-boot-filesystem)).
+  verification ([Repairing the boot filesystem](checks.md#repairing-the-boot-filesystem)).
 - **Terminal.** Each line also goes to stdout, its level in colour, when stdout is a terminal, as
   when you run the script by hand. Under cron it is not, so a run writes no log line to stdout.
 - **Tool versions.** Each run that gets the lock and finds its tools logs the versions of rsync,
@@ -35,12 +34,11 @@ go to `/var/log/image-backup.log`:
 ### The success lines
 
 The final `Backup finished successfully` line is written only when the run logged no error, so a
-monitor can alert on its absence. An image that fails the [verification](checks.md) logs such an
-error.
+monitor can alert on its absence.
 
-A `--verify` run never writes it. Once its checks have run, it ends with
-`Verify finished successfully` or `Verify completed with N error(s)`. A monitor that reads only the
-log's last line sees that until the next backup.
+A `--verify` run never writes it. Once its checks have run, it ends with its own last line
+([Checking an image with --verify](checks.md#checking-an-image-with---verify)). A monitor that reads
+only the log's last line sees that until the next backup.
 
 ### What is not logged
 
@@ -94,21 +92,19 @@ logged an error:
 - Each `_s` value is `0` for a step that did not run.
 - Each value is a whole number without a unit, or `-` when it cannot be read.
 - `free_mb` counts root's reserved blocks as free, as the grow does, so it compares with the
-  reserve. `df` on the mounted image shows about 5% of the filesystem less as available.
+  reserve. `df` on the mounted image shows less as available, by the root reserve that
+  [the README, Restore it](../README.md#restore-it) describes.
 - The first trim after a mount discards all of a filesystem's free space, most of which is already
   a hole in the image file. So `trimmed_mb` is not what the backup disk got back. The change in
-  `alloc_mb` from one run to the next shows that, except across a night that recycled a weekly
-  generation.
-- A night that recycles the oldest generation gives the image's name to that older file. So the
-  next night backs up into it, and that night's `alloc_mb` and `apparent_mb` can jump from the
-  night before.
+  `alloc_mb` from one run to the next shows that, except on the night after a recycle.
+- The night after a recycle backs up into an older file
+  ([Recycling, once N exist](image.md#recycling-once-n-exist)). So that night's `alloc_mb` and
+  `apparent_mb` can jump from the night before.
 - `unfrozen` counts the `WARN` case of [Freeze copy](freeze-copy.md#how-the-file-is-copied), whose
-  copy may be inconsistent. A file copied with an `INFO` is not counted, as no filesystem is
-  mounted read-write from it. A monitor can alert when `unfrozen` is above `0`. The key is not part
-  of the stable interface, so check after each update that it still exists.
-- A run that an error or a signal ends early logs no summary, and neither does `--verify`.
-
-The line is for information only: its keys and values are not part of the stable interface.
+  copy may be inconsistent. A file copied with an `INFO` is not counted. A monitor can alert when
+  `unfrozen` is above `0`; check after each update that the key still exists
+  ([The stable interface](#the-stable-interface)).
+- A run that an error or a signal ends early logs no summary.
 
 ## The rsync file list
 
@@ -116,10 +112,9 @@ The root pass writes one line for every path it changes, in rsync's itemized for
 `/var/log/image-backup.rsync.log`.
 
 - Each backup empties that file and sets its mode to `0600` before it mounts the image. So the
-  file holds the latest backup's changes, and only root can read it.
+  file holds only the latest backup's changes.
 - A backup that cannot do either exits 1 before anything mounts.
-- The root pass excludes the file from the copy, it needs no rotation, and `--verify` never
-  touches it.
+- The root pass excludes the file from the copy, and it needs no rotation.
 
 ## Exit status
 
@@ -159,8 +154,6 @@ Exit 75:
   directory;
 - a `--freeze-copy` file is refused ([Freeze copy](freeze-copy.md#files-that-are-refused)).
 
-`-h` prints the help and `--version` the version, and neither runs anything else.
-
 Every non-zero exit logs an `ERROR` line, except one caused by:
 
 - a signal other than INT, TERM and HUP;
@@ -189,8 +182,8 @@ These stay stable between releases:
 - `image-backup -h` and `image-backup --version`, each given alone, print to stdout and exit 0
   without root, without the lock and without writing the log. So a host can run either as a smoke
   test at any time, even while a backup runs;
-- the `flock` on `/run/image-backup.lock`, held for the whole run: a second copy logs an error and
-  exits 75 without touching the image;
+- the `flock` on `/run/image-backup.lock`, held for the whole run, and what a second copy does
+  ([the README, Run it every night](../README.md#run-it-every-night));
 - the log at `/var/log/image-backup.log`, its line format, and a last line whose message is
   exactly:
   - `Backup finished successfully` in a backup that succeeded;
@@ -204,4 +197,4 @@ interface.
 
 Versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). A change to any
 of these, to the meaning of an option, or to how the script stores the image and its generations
-needs a new major version. `image-backup --version` prints the version of the copy it runs.
+needs a new major version.

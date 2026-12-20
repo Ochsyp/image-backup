@@ -12,11 +12,9 @@ then **Report a vulnerability**. Do not open a public issue.
 
 ## Trust model
 
-- The script runs as root and writes raw disk images. Review every change to it before it is
-  released.
-- It reads no secrets, but the images it writes contain the whole system, keys and databases
-  included. Store them on trusted storage, and never commit or upload them; `.gitignore` blocks
-  `*.img`.
+The script reads no secrets, but its images hold keys, passwords, databases and secrets files.
+Where they are stored, and who can reach that disk, is up to the host: keep them on trusted
+storage, and never commit or upload them.
 
 <!-- standard:begin sealed-releases -->
 ## Sealed releases
@@ -62,55 +60,42 @@ How the seal protects the hosts:
 
 ## Release checks
 
-- **The release tag.** GitHub creates `vX.Y.Z` when the maintainer publishes the draft that the
-  release workflow made. The maintainer's signature is the seal `seal/vX.Y.Z`, not the release tag.
 - **Immutable releases** are on. Once a release is published, its tag cannot be moved, nor deleted
   while the release exists, and its assets cannot change.
-- **Releases up to 3.2.0** came before the seal. Each is the annotated tag `vX.Y.Z` with the
-  message `image-backup vX.Y.Z`, signed with the same key that signs the seals; a host checks it
-  with `git verify-tag` ([docs/install.md](docs/install.md)).
-- **The key.** A host takes the key from GitHub, where it is the account's only signing key, and
-  confirms its fingerprint with the maintainer outside GitHub.
+- **What a host checks** before it installs a release, the signing key included, is in
+  [docs/install.md](docs/install.md#install-from-a-release).
 
 ## What the run protects
 
-The image holds the whole system, keys, passwords and secrets files included. The run keeps it
-root-only and checks it read-only. Where the image is stored, and who can reach that disk, is up
-to the host.
-
 - **Root-only image.** The run keeps the image and the generations it makes readable by root only,
-  where the filesystem keeps Unix owners and modes. It stops when the image's owner and mode do
-  not stay set.
+  where the filesystem keeps Unix owners and modes
+  ([Owner and mode of the image](docs/image.md#owner-and-mode-of-the-image)).
 - **Root-only folders.** It refuses a directory for them that anyone but root can change, or
   replace through a directory above it
-  ([Where the image lives](docs/image.md#where-the-image-lives)). Keeping that directory from the
-  host's other services is up to the host.
+  ([Where the image lives](docs/image.md#where-the-image-lives)).
 - **The mount point.** The image is mounted at `/run/image-backup/mnt`. Before anything mounts,
   each run makes `/run/image-backup` a directory that root owns with mode `0700`, so no other user
   reaches the mounted files. It exits 75 when that path is a symlink or cannot be made so. The
   lock file, `/run/image-backup.lock`, lies outside that directory.
 - **Inert while mounted.** Both partitions are mounted `nosuid,nodev,noexec`, so the setuid
   programs and device nodes in the image stay inert while it is mounted. The verification mounts
-  them read-only as well.
+  them read-only as well ([The verification](docs/checks.md#the-verification)).
 - **umask 077.** Every file and directory that the run creates without a mode of its own is root's
   alone:
-  - the `.partial` that `-i` builds the image in, which the run also sets to root:root `0600`
-    itself;
+  - the `.partial` that `-i` builds the image in;
   - the generations and their `.tmp` files, and the mount point;
   - the rsync file list and the lock file, when the run creates them.
 
   The mount points it creates inside the image get the modes a host gives them instead: `0755`,
-  and `1777` for `tmp`. A log file that the run creates gets mode `0640` and group `adm`
-  ([Owner, mode and rotation](docs/logging.md#owner-mode-and-rotation)).
+  and `1777` for `tmp`. A log file that the run creates follows
+  [Owner, mode and rotation](docs/logging.md#owner-mode-and-rotation).
 - **The rsync file list**, `/var/log/image-backup.rsync.log`, names every path that the root pass
-  changes. So it is root's alone: each backup sets it to mode `0600` before the copy, an existing
-  one included.
+  changes, so it is root's alone ([The rsync file list](docs/logging.md#the-rsync-file-list)).
 
 ## Network
 
 The script makes no network connection. Installing and updating fetch the release and seal tags
-from this repository over git, and the host checks the signature before it installs
-([docs/install.md](docs/install.md)).
+from this repository over git ([docs/install.md](docs/install.md)).
 
 ## Data that stays private
 
@@ -119,7 +104,7 @@ Images, logs and the host's ids never reach the repository, a log of CI or a rel
 - `.gitignore` blocks `*.img`;
 - the tests use synthetic values only
   ([CONTRIBUTING.md, Test data](https://github.com/Ochsyp/image-backup/blob/main/CONTRIBUTING.md#test-data));
-- the hooks and the secret scan refuse private values.
+- the hooks and the secret scan refuse private values ([Automated checks](#automated-checks)).
 
 Never paste logs that contain host details or credentials into issues, pull requests or commits.
 

@@ -13,22 +13,22 @@ After each copy, image-backup checks the finished image without writing to it. T
 
 The run checks the host and the target, and exits 75 on the first problem:
 
-- The host must have one GPT disk with boot as partition 1 and an ext4 root as partition 2, and
-  valid GUIDs for both PARTUUIDs and the PTUUID.
+- The host's system disk must be as [the README, What you need](../README.md#what-you-need) asks,
+  with valid GUIDs for both PARTUUIDs and the PTUUID.
 - The image path must end in a file name and must not be a symlink.
 - Its directory must exist, and must not lie on the host's root or boot partition or on a loop
   device. So an unmounted backup disk stops the run instead of filling the root filesystem.
-- Root must own that directory and every directory above it. Group and others must not be able to
-  write to that directory, nor to a directory above it unless that one is sticky, like `/tmp`.
+- That directory and every directory above it must pass the root-only check in
+  [Where the image lives](image.md#where-the-image-lives).
 - Without `-i`, the image must be a regular file whose disk id is the host's PTUUID.
-- Each `--freeze-copy FILE` must be one that the root pass would copy, and its frozen filesystem
-  must hold no path that the run writes during its copy.
+- Each `--freeze-copy FILE` must pass the exit-75 checks in
+  [Files that are refused](freeze-copy.md#files-that-are-refused).
 
 ## The verification
 
 The run attaches each partition read-only to a loop device of its own, at the partition's offset
 and size and without a partition scan. So no partition node or PARTUUID of the image reaches
-udev. It mounts both filesystems read-only where a backup mounts them. The checks run in this
+udev. It mounts both filesystems where a backup mounts them. The checks run in this
 order:
 
 1. **Partition table.** `sgdisk -v` must report `No problems found`.
@@ -42,8 +42,6 @@ order:
    - `no_optimize_extents` keeps e2fsck from reporting an extent tree only because it could be
      narrower or shallower.
    - Neither writes. Their output reaches the log tagged `[E2FSCK]` and `[FSCK-FAT]`.
-   - Each backup repairs the boot filesystem before it copies into it
-     ([Repairing the boot filesystem](#repairing-the-boot-filesystem)).
 5. **Mounts.** The root filesystem is mounted at `/run/image-backup/mnt` with
    `ro,noload,nosuid,nodev,noexec`; `noload` keeps its journal from being replayed. The boot
    filesystem is mounted inside it with `ro,nosuid,nodev,noexec`, at the host's boot mount point,
@@ -91,10 +89,9 @@ Each `fstab` source is read as `mount` reads it:
 
 A `root=` value is compared as `cmdline.txt` writes it.
 
-An image that `-i` creates has new filesystems, with UUIDs other than the host's. So a host whose
-`fstab` or `cmdline.txt` names its root or boot partition by `UUID=` gets an image that cannot
-boot, and every backup into it fails the verification. Naming both partitions by `PARTUUID=`,
-which the image keeps, passes.
+An image that `-i` creates has new filesystems, with UUIDs other than the host's, but it keeps the
+host's PARTUUIDs. So a `UUID=` for the root or boot partition fails here, and a `PARTUUID=` passes
+([the README, What you need](../README.md#what-you-need)).
 
 ## What a failed check does
 
@@ -112,9 +109,9 @@ Any `ERROR` withholds the success line. The run then:
 The image stays as the backup left it. A `WARN` changes nothing.
 
 `e2fsck -f` reads all of the root filesystem's metadata, so the verification adds to the time of
-each run; `verify_s` in the run summary shows how much. Nothing stays attached or mounted after
-it. An exit through an error or a signal during the verification unmounts and detaches through the
-same cleanup as a backup. The next run releases what a killed one left.
+each run; `verify_s` in the run summary shows how much. An exit through an error or a signal during
+the verification cleans up as [Exit status](logging.md#exit-status) says, and the next run releases
+what a killed one left.
 
 ## Repairing the boot filesystem
 
@@ -138,9 +135,8 @@ The boot rsync that follows a repair recopies any file that the repair truncated
 
 ### Repairing by hand
 
-`--verify` never repairs, and the next backup repairs the image itself. An image that no backup
-touches, such as a weekly copy that version 2.0.0 made, can be repaired by hand while no backup
-runs.
+An image that no backup touches, such as a weekly copy that version 2.0.0 made, can be repaired
+by hand while no backup runs.
 
 1. Open a root shell that holds the lock:
 
@@ -198,6 +194,3 @@ sudo image-backup --verify /mnt/backup/.image-backup/pi.img
 |---|---|---|
 | every check passes | `Verify finished successfully` | 0 |
 | a check fails | `Verify completed with N error(s)`, as an `ERROR` | 1 |
-| together with `-i`, `-g`, `-o`, `-k` or `--freeze-copy` | a usage error | 64 |
-
-It never logs `Backup finished successfully`.

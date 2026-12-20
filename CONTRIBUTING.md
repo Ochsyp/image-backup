@@ -1,7 +1,6 @@
 # Contributing
 
-image-backup has one maintainer. Hosts install only signed, published releases
-([docs/install.md](docs/install.md)), so merged work reaches them only through a release.
+Merged work reaches a host only through a release ([Release contract](#release-contract)).
 
 <!-- standard:begin workflow -->
 ## Workflow
@@ -134,19 +133,12 @@ Run these from the repository root, in Git Bash on Windows or on Linux, before e
 | `sh .githooks/privacy-scan --tracked` | it reports nothing |
 | `.github/standard/bin/doc-check` | it reports nothing |
 
-- **ShellCheck** must be on PATH, or `tests/lint.bats` skips its checks. The script and the
-  scripts under `ci/` may have no findings.
-- **Golden files.** Regenerate one only with `UPDATE_GOLDEN=1`, and review its diff.
-- [docs/testing.md](docs/testing.md) describes the suites.
+- **ShellCheck** must be on PATH, or `tests/lint.bats` skips its checks.
+- **Golden files.** Regenerate them only as
+  [docs/testing.md, Golden files](docs/testing.md#golden-files) says.
 
-CI runs on every pull request and every push to `main` (`ci.yml`). SECURITY.md, Automated checks,
-says what it checks.
-
-- Its test stage `ci/test` runs `bats tests/` with the pinned bats and ShellCheck.
-- Its system stage `ci/system` runs `tests/container` on Debian bookworm's real disk tools, on
-  amd64 and on arm64, the Pi's architecture. It needs root and Docker, so it runs only in CI.
-- Both fail on any skipped test.
-- The release workflow runs all of `ci.yml` on the release commit before it builds the release.
+[docs/testing.md](docs/testing.md) describes the suites, and what CI runs in
+[The container suites](docs/testing.md#the-container-suites).
 
 ## Test data
 
@@ -158,8 +150,9 @@ The tests use synthetic values only, never a real machine's:
 - names starting with `example-`, and the domain `*.invalid`;
 - neutral paths such as `/mnt/backup`.
 
-Values that look private are built from fragments at run time. The privacy rule packs `base` and
-`disk` run on every commit and push (`.github/standard.conf`).
+Values that look private are built from fragments at run time. This repository turns on the
+privacy rule packs `base` and `disk`, so both run on every commit and push
+(`.github/standard.conf`).
 
 <!-- standard:begin releasing -->
 ## Releasing
@@ -233,25 +226,16 @@ or edits or deletes a published one.
 
 ## Release contract
 
-- **What a release is.** The GitHub release `vX.Y.Z` of the commit on `main` that set `VERSION`.
-  Its assets are the standard's archive `image-backup-X.Y.Z.tar.gz` and `SHA256SUMS`.
+- **What a release is.** The release that [Releasing](#releasing) makes. Its assets are the
+  standard's archive `image-backup-X.Y.Z.tar.gz` and `SHA256SUMS`.
   - The archive holds the script, `VERSION`, `LICENSE`, README, CHANGELOG, SECURITY and `docs/`,
     under the folder `image-backup-X.Y.Z/`, plus the standard's release manifest
     `image-backup-release.json`.
   - The files that `.gitattributes` marks `export-ignore` stay out: the tests, `ci/`, `.github/`,
     `.githooks/`, `CONTRIBUTING.md`, `docs/writing.md` and the dotfiles.
-  - The archive is attested in this public repository.
-- **Where it is installed.** A host installs a release as a git checkout of its tag in
-  `/opt/image-backup`, never `main`, and cron runs the script through the link
-  `/usr/local/sbin/image-backup` ([docs/install.md](docs/install.md)). The archive is for reading
-  and for other installs; a host does not need it.
-- **What a host checks.** From 3.2.1 on, the seal `seal/vX.Y.Z`, as `SECURITY.md`, Sealed
-  releases, lists. It checks out `vX.Y.Z` only after the seal passes, while no backup holds
-  `/run/image-backup.lock`, and then runs `bash -n`, `-h` and `--version`. Releases up to 3.2.0
-  have no seal: their annotated tag `vX.Y.Z` is signed with the same key instead, and a host checks
-  that tag with `git verify-tag`.
-- **The hold.** A release that a host must not install stays unsealed.
-  - A sealed one is held on the host: a host that installs by hand leaves it out.
-  - A host whose updater installs image-backup lists it in that updater's skip list, or holds the
+- **Where it is installed, and what a host checks.** [docs/install.md](docs/install.md) says both.
+  The archive is for reading and for other installs; a host does not need it.
+- **The hold.** A sealed release that a host must not install is held on the host:
+  - a host that installs by hand leaves it out;
+  - a host whose updater installs image-backup lists it in that updater's skip list, or holds the
     updater until a later sealed release replaces it.
-  - Then X.Y.Z+1 ships.
