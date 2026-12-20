@@ -155,8 +155,9 @@ files back to the backup disk, so the file takes about as much room as its data.
 
 - A trim that fails logs a `WARN`. The image then keeps those blocks until a later trim succeeds;
   nothing else is wrong.
-- Each backup logs what its trim gave back, tagged `[FSTRIM]`, and its run summary the total as
-  `trimmed_mb`.
+- Each trim logs what it discarded, tagged `[FSTRIM]`, and the run summary the total as
+  `trimmed_mb`. That is not what the backup disk got back
+  ([Run summary](logging.md#run-summary)).
 
 The backup disk's filesystem must punch holes for the trim to free anything, as ext4, XFS and
 Btrfs do. One that cannot, such as vfat or exFAT, refuses every trim with "the discard operation

@@ -15,6 +15,11 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
   others link to it. The install steps, not every host, are what take only signed releases, as
   `SECURITY.md`, Sealed releases, says.
 
+### Fixed
+
+- `docs/image.md` says that `[FSTRIM]` and `trimmed_mb` count what the trim discarded, not what
+  the backup disk got back, as `docs/logging.md` already did.
+
 ## [3.2.2] - 2026-12-20
 
 ### Changed
