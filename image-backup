@@ -43,7 +43,7 @@
 # The release version in X.Y.Z form; only a release changes it. The standard's release-prepare
 # writes this line and standard-check (VERSION_COPY) matches it to VERSION, both as text, so it
 # stays one plain assignment.
-VERSION="3.2.1"
+VERSION="3.2.2"
 LOGFILE="${IB_LOGFILE:-/var/log/image-backup.log}"
 # The root rsync's --log-file, one line per path it changes, so the log itself gets only the
 # --stats summary. backup() empties it and makes it root's alone before each copy.
