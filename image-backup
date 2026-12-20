@@ -125,7 +125,7 @@ MARKER=""
 # this run has checked it with e2fsck -f -y.
 FS_CLEAN=TRUE
 FS_CHECKED=FALSE
-# The seconds of the copy and of fstrim, and the MB fstrim gave back, for the run summary.
+# The seconds of the copy and of fstrim, and the MB fstrim discarded, for the run summary.
 RSYNC_S=0
 TRIM_S=0
 TRIMMED_MB=-
@@ -2245,7 +2245,7 @@ measure_image() {
 
 # Log the INFO line "Run summary: KEY=VALUE ...": the seconds the run took, the seconds of the
 # steps given as $1 to $3 (grow, verify, generation) and of the copy and the trim, and in MB what
-# a grow added, what the rsync left free in the image's root filesystem, what fstrim gave back,
+# a grow added, what the rsync left free in the image's root filesystem, what fstrim discarded,
 # what the image this run backed up occupies and spans, as measure_image read them, and what its
 # directory's disk has free now, then the seconds filesystems stayed frozen for --freeze-copy and
 # the files it copied unfrozen though they may be in use. A value that cannot be read shows as '-'.
