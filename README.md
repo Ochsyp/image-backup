@@ -4,24 +4,20 @@ image-backup makes a live, incremental backup of a running Raspberry Pi into a s
 that you can write to an SD card or SSD and boot. It is for a Pi that runs Raspberry Pi OS or
 Debian and backs itself up every night, from root's crontab, onto an external disk.
 
-Hosts install published, sealed releases only, never `main` ([Get it](#get-it)).
-
 ## What it does
 
 Each run copies the running root filesystem and the boot partition with rsync into a sparse
-`.img` file on external storage. Later runs only transfer what changed.
+`.img` file.
 
 - **Bootable.** The image carries the host's PTUUID and PARTUUIDs, so it can be written straight
   to an SD card or SSD and booted.
 - **Fixed size.** The image keeps its size from run to run, with a reserve of free space for the
-  next copies. It grows only when the reserve runs low or the copy will write more than the room
-  there is ([Image size](docs/image.md#image-size)).
+  next copies ([Image size](docs/image.md#image-size)).
 - **Checked.** After each copy it checks the finished image read-only: its partition table and
   filesystems, the boot files, and the root partition that `cmdline.txt` and `fstab` name
   ([Checking the image](docs/checks.md)).
 - **Weekly copies.** Once a week a run also copies the finished image to a dated generation beside
   it, and keeps the newest three by default ([Weekly generations](docs/image.md#weekly-generations)).
-- **Success line.** It reports success only when every step and check passed.
 
 ```mermaid
 flowchart TD
@@ -51,7 +47,7 @@ flowchart TD
    fails.
 3. It releases mounts and loop devices that a killed run left.
 4. It measures what the copy will write. It stops when the backup disk cannot hold that, and grows
-   the image when the reserve is too small.
+   the image when the reserve runs low or the copy needs more room than there is.
 5. It copies `/` and the boot partition into the image, and gives the blocks of deleted files back
    to the backup disk.
 6. It checks the image read-only.
@@ -64,7 +60,7 @@ summary, and exits:
 
 - 75 when the image has other names than a weekly copy's, or its disk does not keep root's owner
   and mode `0600` on it;
-- 1 for any other step, such as a failed copy ([Exit status](docs/logging.md#exit-status)).
+- 1 for any other step, such as a failed copy of `/` ([Exit status](docs/logging.md#exit-status)).
 
 ## What you need
 
@@ -74,8 +70,8 @@ summary, and exits:
 | Its system disk | GPT-partitioned, with the boot partition as partition 1 and an ext4 root as partition 2 |
 | Root | the run needs root privileges |
 | Debian packages | `rsync`, `gdisk`, `dosfstools`, `e2fsprogs`, `fdisk`, `mount`, `util-linux` and `udev` |
-| To install and update it | git 2.34 or later, and ssh-keygen from OpenSSH 8.2p1 or later (`openssh-client`) |
-| A backup disk | room for the image and N+1 weekly generations, where N is `-k`, 3 by default; root-only folders and a filesystem that keeps Unix owners, below |
+| To install and update it | git and ssh-keygen (`openssh-client`), in the versions that [Install from a release](docs/install.md#install-from-a-release) names |
+| A backup disk | room for the image and N+1 weekly generations, where N is `-k`; root-only folders and a filesystem that keeps Unix owners, below |
 
 Install the packages: `sudo apt install rsync gdisk dosfstools e2fsprogs fdisk mount util-linux udev`.
 
@@ -83,16 +79,15 @@ To see whether the system disk is GPT, run `lsblk -o NAME,PTTYPE`: its line must
 
 Hosts that are refused, or whose backups always fail:
 
-- **A kernel under another name.** A host that boots a kernel under another name, such as the
-  `vmlinuz-*` that Debian's `raspi-firmware` package names with `kernel=` in `config.txt`, fails
-  the verification. Every backup then exits 1 without the success line or a weekly copy.
+- **A kernel under another name**, such as the `vmlinuz-*` that Debian's `raspi-firmware` package
+  names with `kernel=` in `config.txt`. A host that boots one fails the verification in every
+  backup ([What a failed check does](docs/checks.md#what-a-failed-check-does)).
 - **MBR and other layouts** are refused: the image is always GPT and cannot carry an MBR disk's
   PTUUID and PARTUUIDs.
 - **f2fs roots** are refused: the image root is always ext4, which the copied `fstab` and
   `cmdline.txt` would not match.
-- **`UUID=` in fstab or cmdline.txt.** An image that `-i` creates has new filesystem UUIDs. A host
-  that names its root or boot partition by `UUID=` gets an image that cannot boot, and every backup
-  fails the verification. Name both by `PARTUUID=`
+- **`UUID=` in fstab or cmdline.txt.** A host that names its root or boot partition by `UUID=` gets
+  an image that cannot boot, and every backup fails the verification. Name both by `PARTUUID=`
   ([How root= and fstab sources are read](docs/checks.md#how-root-and-fstab-sources-are-read)).
 
 Tools:
@@ -102,7 +97,6 @@ Tools:
 - A run that cannot find one of the disk, filesystem, mount, copy or check tools it runs on PATH
   exits 75 and names it. It never prompts and installs nothing.
 - `--freeze-copy` also needs `fsfreeze` and `setsid` from `util-linux`.
-- git and ssh-keygen check the SSH signature of each release's seal with `git verify-tag`.
 
 The backup disk:
 
@@ -119,22 +113,11 @@ The backup disk:
 
 ## Get it
 
-A host keeps a release as a git checkout in `/opt/image-backup` and runs it through the symlink
-`/usr/local/sbin/image-backup`. Install it by hand, as root through `sudo`, with the steps in
-[Install, update and roll back](docs/install.md):
-
-1. Install git and ssh-keygen.
-2. Put the maintainer's release-signing key, its fingerprint confirmed outside GitHub, into
-   `/etc/image-backup/allowed_signers`. If GitHub lists more than one signing key, stop and ask the
-   maintainer.
-3. Clone the repository to `/opt/image-backup` without checking anything out.
-4. Check that the release is published, and verify its seal `seal/vX.Y.Z`; a release up to 3.2.0
-   has none, and its own tag is verified instead. Never install a draft, a pre-release or a tag
-   that the Releases page does not list. Go on only if every check holds.
-5. Check the tag out, link the script and run `image-backup --version`.
-
-The same page says how to [update](docs/install.md#update), [roll back](docs/install.md#roll-back)
-and [remove it](docs/install.md#remove-it).
+Install it with the steps in [Install, update and roll back](docs/install.md). They install a
+published release, never `main`, and only once its signature verifies
+([What a release is](docs/install.md#what-a-release-is)). The same page says how to
+[update](docs/install.md#update), [roll back](docs/install.md#roll-back) and
+[remove it](docs/install.md#remove-it).
 
 ## Use it
 
@@ -156,12 +139,11 @@ Only `-i` creates an image. Without it, `IMGFILE` must already exist and be an i
 | `--freeze-copy FILE` | Copy `FILE`, an image file that an app has attached to a loop device and mounted, while its filesystems are frozen; repeatable, long form only ([Freeze copy](docs/freeze-copy.md)) |
 | `--verify` | Check the image read-only and exit without a backup ([--verify](docs/checks.md#checking-an-image-with---verify)) |
 | `-h`, `--help` | Show the help and exit 0 |
-| `--version` | Print `image-backup` and the version, as in `image-backup 1.2.3`, and exit 0 |
+| `--version` | Print `image-backup` and the version of the copy it runs, as in `image-backup 1.2.3`, and exit 0 |
 
 Limits on the arguments:
 
-- `-i` is refused with exit 64 when `PATH` exists, or 75 when it is a symlink. Without `SIZE_MB`,
-  the size is what the copy will hold plus a tenth, plus twice the reserve.
+- `-i` is refused with exit 64 when `PATH` exists, or 75 when it is a symlink.
 - `-o` refuses any other rsync option, and a `PATTERN` that rsync would read as a rule: `!`, or one
   starting with `+ ` or `- `.
 - `--verify` is refused with exit 64 together with `-i`, `-g`, `-o`, `-k` or `--freeze-copy`.
@@ -170,8 +152,8 @@ Limits on the arguments:
 
 ### Create the image once
 
-Mount the backup disk first, as [What you need](#what-you-need) says. Then run `-i` once by hand,
-as root, with the path of the image to create:
+Mount the backup disk first, with the options in [What you need](#what-you-need). Then run `-i`
+once by hand, as root, with the path of the image to create:
 
 ```bash
 sudo /usr/local/sbin/image-backup -o "--exclude=/srv/app/data.img" -i /mnt/backup/pi.img
@@ -182,8 +164,8 @@ sudo /usr/local/sbin/image-backup -o "--exclude=/srv/app/data.img" -i /mnt/backu
 - It copies the whole system, so it takes much longer than a nightly run. It also makes the first
   weekly generation, a second full copy.
 - It ends with `Backup finished successfully`.
-- The image gets its name as soon as it is built, before the copy. If the copy then fails or is
-  stopped, run the same command without `-i`.
+- If the copy fails or is stopped, run the same command without `-i`
+  ([What -i lays out](docs/image.md#what--i-lays-out)).
 - Never put `-i` into the crontab: once the image exists, `-i` exits 64.
 
 ### Run it every night
@@ -194,28 +176,27 @@ Add a line to root's crontab with `sudo crontab -e`, for example:
 0 3 * * * /usr/local/sbin/image-backup -o "--exclude=/srv/app/data.img" /mnt/backup/pi.img
 ```
 
-Only one copy runs at a time. Each run holds an `flock` on `/run/image-backup.lock` until it
-exits. A second copy started meanwhile logs an error and exits 75 without touching the image. The
-lock file is never removed.
+Each run holds an `flock` on `/run/image-backup.lock` until it exits, and never removes the lock
+file. A second copy started meanwhile logs an error and exits 75 without touching the image.
 
-Files in use are copied live: see [What can go wrong](#what-can-go-wrong) before you choose `-o` or
-`--freeze-copy`.
+Before you choose `-o` or `--freeze-copy`, read about files in use in
+[What can go wrong](#what-can-go-wrong).
 
 ### Before anything is written
 
-The run checks the host and the target first, and exits 75 on the first problem. The checks are
-in [Checks before anything is written](docs/checks.md#checks-before-anything-is-written); what
-`-i` lays out is in [What -i lays out](docs/image.md#what--i-lays-out).
+The checks of the host and the target are in
+[Checks before anything is written](docs/checks.md#checks-before-anything-is-written); what `-i`
+lays out is in [What -i lays out](docs/image.md#what--i-lays-out).
 
 ### See that it worked
 
-- The log `/var/log/image-backup.log` ends with `Backup finished successfully` only when the run
-  logged no error. A monitor can alert on its absence ([The log](docs/logging.md#the-log)).
+- The log `/var/log/image-backup.log` ends with `Backup finished successfully`
+  ([The success lines](docs/logging.md#the-success-lines)).
 - The exit status is 0 ([Exit status](docs/logging.md#exit-status)).
-- `sudo image-backup --verify IMGFILE` checks an image again without changing it. It exits 75 while
-  a backup runs. Until the next backup, the log then ends with `Verify finished successfully`
-  instead of `Backup finished successfully`, so a monitor that watches for the success line
-  alerts.
+- `sudo image-backup --verify IMGFILE` checks an image again
+  ([--verify](docs/checks.md#checking-an-image-with---verify)). It exits 75 while a backup runs.
+  Until the next backup, the log then ends with `Verify finished successfully` instead of
+  `Backup finished successfully`, so a monitor that watches for the success line alerts.
 
 ## Restore it
 
@@ -272,7 +253,7 @@ Until you expand it, users other than root may find little or no space available
 | Exit 75, `ERROR` about `/run/image-backup` | the run directory is a symlink, or cannot be made a root-owned `0700` directory |
 | `Backup completed with N error(s); withholding the success line` | a step or a check failed: read the `ERROR` lines above it ([What a failed check does](docs/checks.md#what-a-failed-check-does)) |
 | `ERROR` that a grow is refused | the host's disk or the backup disk lacks room ([A grow that is refused](docs/image.md#a-grow-that-is-refused)) |
-| Exit 1, `ERROR` that the backup disk has less free than the copy may newly take | the run stopped before the copy and before any grow: free room on the backup disk, or exclude more with `-o`, then run again ([Room on the backup disk](docs/image.md#room-on-the-backup-disk)) |
+| Exit 1, `ERROR` that the backup disk has less free than the copy may newly take | free room on the backup disk, or exclude more with `-o`, then run again ([Room on the backup disk](docs/image.md#room-on-the-backup-disk)) |
 | `ERROR` that a weekly copy is dated after today | the clock was wrong: correct it, then rename or remove that copy ([When a copy is due](docs/image.md#when-a-copy-is-due)) |
 | `WARN` that the trim is not supported | the backup disk's filesystem cannot punch holes; nothing else is wrong ([Sparse file and trim](docs/image.md#sparse-file-and-trim)) |
 | `WARN` that the last run stopped midway | the run checks the filesystem and compares every file this time ([A run that stops midway](docs/image.md#a-run-that-stops-midway)) |
@@ -299,7 +280,7 @@ it with `--freeze-copy` ([Freeze copy](docs/freeze-copy.md)).
 | [docs/checks.md](docs/checks.md) | the verification, repairing the boot filesystem, `--verify` |
 | [docs/freeze-copy.md](docs/freeze-copy.md) | `--freeze-copy` |
 | [docs/logging.md](docs/logging.md) | the log, the run summary, exit status, the stable interface |
-| [docs/testing.md](docs/testing.md) | the test suites, how to run them, and what they cannot show |
+| [docs/testing.md](docs/testing.md) | the test suites and what they cannot show |
 | [docs/history.md](docs/history.md) | what changed in the versions before 3.2.0 |
 | [SECURITY.md](SECURITY.md) | the trust model, releases, and what the run protects |
 | [CHANGELOG.md](CHANGELOG.md) | what changed in each release |

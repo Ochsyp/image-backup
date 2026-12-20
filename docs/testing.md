@@ -10,12 +10,7 @@ before a push are in CONTRIBUTING.md, Checks. This page covers:
 ## The unit suite
 
 The tests use [bats-core](https://github.com/bats-core/bats-core) 1.5 or later with stub commands,
-so they need neither root nor a real disk. Run them from the repository root, in Git Bash or on
-Linux:
-
-```bash
-bats tests/
-```
+so they need neither root nor a real disk.
 
 | File | What it holds |
 |---|---|
@@ -49,8 +44,9 @@ More on some of them:
 
 ### Golden files
 
-`UPDATE_GOLDEN=1 bats tests/characterize.bats tests/fullrun.bats` regenerates the expected
-command traces and log messages in `tests/golden/`. Review that diff before committing it.
+Regenerate the expected command traces and log messages in `tests/golden/` only with
+`UPDATE_GOLDEN=1 bats tests/characterize.bats tests/fullrun.bats`. Review that diff before
+committing it.
 
 | In | Shown as |
 |---|---|
@@ -61,7 +57,8 @@ command traces and log messages in `tests/golden/`. Review that diff before comm
 ### ShellCheck
 
 `image-backup`, the scripts under `ci/` and the container helpers must have no ShellCheck
-findings. The checks are skipped when `shellcheck` is not on PATH.
+findings. What happens without `shellcheck` on PATH is in
+[CONTRIBUTING.md, Checks](https://github.com/Ochsyp/image-backup/blob/main/CONTRIBUTING.md#checks).
 
 ### Release metadata
 
@@ -100,11 +97,10 @@ The `VERSION=` line in `image-backup` is not among them: `sh .github/standard/bi
   | `IB_PROC_MOUNTS` | the mount table |
   | `IB_LOCKFILE` | the lock file |
   | `IB_TODAY` | the date that names and ages the weekly generations |
-  | `IB_TTY` | each log line written to stdout, as on a terminal |
+  | `IB_TTY` | each log line written to stdout, as on a terminal; under bats stdout is not a terminal |
   | `IB_FREEZE_MAX` | the seconds after which the `--freeze-copy` watchdog thaws, 600 by default |
 
-- **stdout.** Under bats stdout is no terminal, so a run writes no log line there unless a test
-  sets `IB_TTY`.
+
 - **What is stubbed.** `flock`, `renice` and `ionice` are stubbed like the disk tools. Text and
   file tools such as `awk`, `sed`, `mkdir`, `chmod` and `chgrp` stay real.
 
@@ -117,15 +113,15 @@ stages:
 | Stage | Runs |
 |---|---|
 | test, `ci/test` | this suite, with the pinned bats and ShellCheck |
-| system, `ci/system` | the suites in `tests/container`, on the real disk tools of a Debian bookworm image, once on amd64 and once on arm64 |
+| system, `ci/system` | the suites in `tests/container`, on the real disk tools of a Debian bookworm image, the base of Raspberry Pi OS 12, once on amd64 and once on arm64 |
 
 The system stage builds the image from `ci/bookworm`, pinned by digest; Dependabot refreshes it
-monthly. It runs on the real tools because stubs cannot show what they do.
+monthly.
 
-The stage runs once on amd64 and once on GitHub's arm64 runner, the Pi's architecture. The arm64
-job covers the arm64 disk tools and rsync, and an arm64 kernel's loop devices, ext4, vfat and
-fsfreeze. It does not cover the Pi's own kernel or SD card. Each job builds the image for its
-own architecture, and `ci/system` stops before any run if the image would run through emulation.
+The arm64 job runs on GitHub's arm64 runner, the Pi's architecture. It covers the arm64 disk tools
+and rsync, and an arm64 kernel's loop devices, ext4, vfat and fsfreeze. Each job builds the image
+for its own architecture, and `ci/system` stops before any run if the image would run through
+emulation.
 
 | Suite | Container | What it runs |
 |---|---|---|
@@ -176,6 +172,6 @@ describes it.
 
 ## What the tests cannot show
 
-The stubs prove the script's logic only. The container suites add real loop devices and the real disk
-tools of Debian bookworm, which Raspberry Pi OS 12 is based on. They run on GitHub's runner, whose
-kernel and processor differ from a Pi's. What depends on a Pi's own kernel, image and data still needs a run on a Pi.
+The stubs prove the script's logic only. The container suites add real loop devices and real disk
+tools, but run on a kernel and a processor other than a Pi's. What depends on a Pi's own kernel,
+SD card, image and data still needs a run on a Pi.

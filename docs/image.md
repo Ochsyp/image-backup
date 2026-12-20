@@ -15,7 +15,7 @@ How image-backup sizes the image, where it may live, and how it keeps weekly cop
 
 The image keeps its size from run to run, so the rsync updates the files in it in place and each
 run writes only what changed. Its root filesystem holds a reserve of free space for the files the
-next copies add: 4096 MB, unless `-g` sets another.
+next copies add, as large as `-g` sets ([the README, Use it](../README.md#use-it)).
 
 ### What the run measures
 
@@ -34,10 +34,9 @@ needs room for the new files while the old ones are still there.
 - A night after a cut-off run measures without `--checksum`. A file that the quick check takes as
   unchanged keeps its size, and the copy rewrites it in place.
 - The dry run reads every file's metadata on both sides once more. So it adds to `grow_s` about the
-  time rsync needs to list the files; the `INFO` line of the measurement gives its seconds.
+  time rsync needs to list the files.
 - `-g 0` neither measures nor starts a grow; it still finishes one that a cut-off run left. A copy
-  that does not fit then fails with rsync's error, and nothing checks the
-  [room on the backup disk](#room-on-the-backup-disk).
+  that does not fit then fails with rsync's error.
 
 ### When and how much the image grows
 
@@ -52,8 +51,9 @@ about 1.6 % of it, is not counted. So a grow leaves a little less free than that
 more than the reserve. Nothing ever makes the image smaller.
 
 On most nights the copy writes a few hundred MB, and the reserve decides. After a weekly
-generation is recycled, the copy goes into a file some weeks old and writes far more; the grow
-makes room for it. With the default reserve a grow adds more than 4 GiB and takes a minute or two.
+generation is recycled, the copy goes into a file about N weeks old, N being what `-k` keeps. It
+then writes far more, and the grow makes room for it. With the default reserve a grow adds more
+than 4 GiB and takes a minute or two.
 
 A grow takes four steps, each logged:
 
@@ -91,9 +91,9 @@ the image a larger disk to restore to, or free room on the backup disk.
 ### Room on the backup disk
 
 Before the copy, and before a grow, the run checks that the backup disk can hold what the copy may
-newly take there. The image is sparse: a write takes new room only where the file has a hole, and a
-block the file already has is rewritten in place. So the copy may newly take what it will write,
-but no more than the image file's holes and what a grow about to run adds.
+newly take there. A write into the [sparse](#sparse-file-and-trim) image takes new room only where
+the file has a hole, and a block the file already has is rewritten in place. So the copy may newly
+take what it will write, but no more than the image file's holes and what a grow about to run adds.
 
 That figure is an upper bound, so the check can stop a copy that would have fitted
 ([What the run measures](#what-the-run-measures)). A changed file counts whole though only its
@@ -108,7 +108,7 @@ When the backup disk has less free than that, the run:
 - removes the image's `.inprogress` marker if this run made it and wrote nothing to the image, so
   the next run is an ordinary one. Any other marker stays.
 
-Free room on the backup disk, or exclude more with `-o`, then run again.
+[The README, What can go wrong](../README.md#what-can-go-wrong) says what to do then.
 
 - The check needs what the copy will write. So it does not run with `-g 0`, on the run with `-i`
   that makes the image, or when the dry run fails.
@@ -122,14 +122,14 @@ Free room on the backup disk, or exclude more with `-o`, then run again.
 `-i` makes partition 2 as large as `SIZE_MB`. Without it, partition 2 is as large as what the
 copy will hold, plus a tenth for the filesystem's own needs, plus twice the reserve.
 
-What the copy will hold is what an rsync dry run with the same excludes counts, but no more than
-the space `/` takes. rsync counts a sparse file at its full length, while the copy keeps its
-holes.
+What the copy will hold is what a dry run of the whole copy counts, with the excludes and the cap
+of [What the run measures](#what-the-run-measures). rsync counts a sparse file at its full length,
+while the copy keeps its holes.
 
 Either size is cut, with a `WARN`, to the largest that keeps the image within the host's own
-disk, so that it can be restored to it. The reserve then starts smaller, and the first grows are
-refused until data leaves the host. When even the copy and its tenth do not fit, `-i` stops with
-an `ERROR` and creates nothing.
+disk ([A grow that is refused](#a-grow-that-is-refused) says why). The reserve then starts
+smaller, and the first grows are refused until data leaves the host. When even the copy and its
+tenth do not fit, `-i` stops with an `ERROR` and creates nothing.
 
 ### What -i lays out
 
@@ -142,7 +142,8 @@ an `ERROR` and creates nothing.
 
 - It builds the image as `PATH.partial` and renames it to `PATH` as the last step of building it,
   before the copy. So a run that fails while building leaves only the `.partial`, which the next
-  `-i` run replaces. A run that fails later leaves `PATH`: run the same command without `-i`.
+  `-i` run replaces. A run that fails later leaves `PATH`
+  ([the README, Create the image once](../README.md#create-the-image-once)).
 - The image takes the host's boot and root filesystem labels, or `boot` and `rootfs` where the
   host has none.
 
@@ -194,16 +195,16 @@ image with `.inprogress` added, such as `/mnt/backup/pi.img.inprogress`.
 
 A run that finds the marker:
 
-1. logs a `WARN`, because the last run stopped while the image was half updated;
+1. logs a `WARN`, because the last run stopped while the image was half updated: a mix of old and
+   new files, with the files rsync was writing half written;
 2. checks the root filesystem with `e2fsck -f -y` before it mounts it;
 3. has rsync compare the contents of every file rather than only their sizes and dates. A file
    that rsync was updating in place can keep its old size and date. That copy reads every file
    and takes longer.
 
 A run that logs an error keeps the marker, so the run after it does the same. One error is an
-exception: a grow that is refused because of the host's disk size or the backup disk's free space.
-The image is then unchanged, so the marker is still removed once the image passes its
-verification.
+exception: a [grow that is refused](#a-grow-that-is-refused). The marker is then still removed once
+the image passes its verification.
 
 ## Where the image lives
 
@@ -256,7 +257,7 @@ After each change, the run reads the owner and mode back. They do not stay set o
 CIFS share mounted with default options. Then the run exits 75 before anything is written into the
 image or attached. Its `ERROR` names the owner, group and mode it finds, the filesystem's type and
 the mount options that keep them ([the README, What you need](../README.md#what-you-need)). `-i`
-then leaves only the `.partial`, which the next `-i` run replaces.
+then leaves only the `.partial`.
 
 ## Weekly generations
 
@@ -284,15 +285,11 @@ flowchart TD
   F --> R
 ```
 
-1. A run checks whether a copy is due: when there is no generation yet, or the newest is 7 or more
-   days old. With `-k 0` it does nothing at all: no copy, no removal. A newest one dated after the
-   host's date means no copy and an `ERROR`; the removals still run.
-2. Until N generations exist, the new one is a copy of the image, made only when the free space is
-   at least 105% of the space the image occupies.
-3. Once N or more exist, the finished image becomes the new generation through a hard link
-   under its dated name, and the oldest generation is renamed to the image's name. A backup disk
-   without hard links gets a copy instead, and the oldest generation is removed.
-4. Last, the run removes all but the newest N.
+1. A run checks whether a copy is due ([When a copy is due](#when-a-copy-is-due)).
+2. Until N generations exist, the new one is a copy of the image ([Copies](#copies)).
+3. Once N or more exist, the finished image becomes the new generation, and the oldest takes the
+   image's name ([Recycling, once N exist](#recycling-once-n-exist)).
+4. Last, the run removes all but the newest N ([How many are kept](#how-many-are-kept)).
 
 ### When a copy is due
 
@@ -304,18 +301,17 @@ flowchart TD
 
 ### How many are kept
 
-`-k N` keeps the newest N, 0 to 99, 3 by default. After its copy step, also when no copy was due
-or the copy failed, the run removes all but the newest N. So a lower N takes effect at the next
-run. `-k 0` turns generations off: the run makes no copy and removes none, and the generations
-that exist stay until you remove them.
+After its copy step, also when no copy was due or the copy failed, the run removes all but the
+newest N that `-k N` keeps ([the README, Use it](../README.md#use-it)). So a lower N takes effect
+at the next run. With `-k 0` the generations that exist stay until you remove them.
 
 ### Recycling, once N exist
 
 Once N or more generations exist, the run copies nothing:
 
 1. The finished image itself becomes the new generation, through a hard link under its dated name.
-2. The oldest generation is renamed to the image's name. The next run brings that one up to date,
-   which takes as long as a week's changes.
+2. The oldest generation, about N weeks old, is renamed to the image's name. The next run brings
+   that one up to date, which takes as long as N weeks of changes.
 
 The image's name never goes missing. A run stopped between the two steps leaves the image with a
 second name, which the next run sees and completes with a `WARN`. If the image has a second name that
@@ -326,8 +322,7 @@ A backup disk without hard links, such as vfat or exFAT, refuses the link. The r
 
 ### Copies
 
-- Until N generations exist, each new one is a copy, written before the oldest is removed. So the
-  directory needs room for the image and N+1 copies.
+- Until N generations exist, each new one is a copy, written before the oldest is removed.
 - The run copies only when the free space is at least 105% of the space the image occupies.
 - A copy is sparse like the image, and root's alone: mode `0600`.
 - A copy is written as `BASE.YYYY-MM-DD.img.tmp`, synced, renamed and its directory synced, so none
@@ -358,15 +353,13 @@ line and exits 1, although the image itself is complete.
 - **What it keeps.** The root pass, `rsync -aHAX --numeric-ids`, copies hard links, ACLs and
   extended attributes, file capabilities among them, and keeps numeric owner and group ids. So a
   restored system matches the host.
-- **A copy that stops midway.** rsync writes each changed file in place, so a cut leaves the
-  image a mix of old and new files, and the files rsync was writing half written. The image keeps
-  its `.inprogress` marker, and the next run checks it and compares every file's contents
-  ([A run that stops midway](#a-run-that-stops-midway)). Until a run finishes, restore from the
-  newest generation ([Restore it](../README.md#restore-it)).
+- **A copy that stops midway**: [A run that stops midway](#a-run-that-stops-midway) says what it
+  leaves and how the next run recovers it, and [Restore it](../README.md#restore-it) which file to
+  restore until then.
 - **I/O errors.** It never runs with `--ignore-errors`. So after an I/O error on the host, rsync
   deletes nothing from the image; it then exits 23, and the run stops with exit 1.
-- **Files in use** are copied live
-  ([the README, What can go wrong](../README.md#what-can-go-wrong)).
+- **Files in use**: [the README, What can go wrong](../README.md#what-can-go-wrong) says how they
+  are copied.
 - **Priority.** Each run that gets the lock lowers its CPU priority with `renice -n 10` and its I/O
   priority with `ionice -c 2 -n 7`, the lowest best-effort level. Every command it starts inherits
   them, so the run yields to the host's own work. Neither tool is required: when either is missing

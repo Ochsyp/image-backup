@@ -16,8 +16,8 @@ Name the file in root's crontab line, for example:
 0 3 * * * /usr/local/sbin/image-backup --freeze-copy /srv/app/app-data.img /mnt/backup/pi.img
 ```
 
-The option is repeatable, and has a long form only. It needs `fsfreeze` and `setsid` from
-`util-linux`.
+`--freeze-copy` needs `fsfreeze` and `setsid` from `util-linux`. The README gives the option's
+form in [Use it](../README.md#use-it).
 
 ## How the file is copied
 
@@ -37,8 +37,8 @@ Some files are copied without a freeze:
 | is attached to a loop device with no mount the run can see | without a freeze | a `WARN` |
 
 A mount made in another mount namespace, such as a container's, is not visible to the run and is
-not frozen: mount the file where the host sees it. The run summary's `unfrozen` counts the files of
-the `WARN` case.
+not frozen: mount the file where the host sees it. To alert on the `WARN` case, see `unfrozen` in
+the [run summary](logging.md#run-summary).
 
 ## What the freeze promises
 
@@ -99,6 +99,6 @@ The run writes to each of them during the copy, so it would wait on its own writ
 watchdog thaws. The `ERROR` line names the path and the mount; move one of them.
 
 A mount that appears after the run started is found right before the freeze: the run logs an
-`ERROR`, freezes nothing and keeps the image's copy from the night before. Only a path that lies on
+`ERROR` and freezes nothing, as for a failed freeze. Only a path that lies on
 the frozen filesystem itself, a bind mount of it included, is found. One on a filesystem stacked on
 it, such as an overlay, is not.

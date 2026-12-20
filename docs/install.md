@@ -16,16 +16,18 @@ one.
 
 ## What a release is
 
-Hosts run published releases, never `main`, so that root runs only code that was reviewed and
-sealed. A release is:
+These steps install a published release, never `main`, so that root runs only code that was
+reviewed and sealed. A release is:
 
 - a GitHub release `vX.Y.Z` of this repository that the maintainer published and did not mark as
-  a pre-release. GitHub creates its tag when the release is published;
-- from 3.2.1 on, sealed: the annotated tag `seal/vX.Y.Z` on the same commit, with the message
-  `image-backup vX.Y.Z`, signed with the maintainer's release-signing SSH key. A release without
-  a seal is not installed.
+  a pre-release;
+- from 3.2.1 on, sealed with the tag `seal/vX.Y.Z`, with the message `image-backup vX.Y.Z`, that
+  [SECURITY.md, Sealed releases](../SECURITY.md#sealed-releases) describes. The seal, not the tag
+  `vX.Y.Z`, carries the maintainer's signature, and these steps install such a release only once
+  its seal verifies;
 - up to 3.2.0, before the seal: the tag `vX.Y.Z` itself is annotated, with the message
-  `image-backup vX.Y.Z`, and signed with the same key.
+  `image-backup vX.Y.Z`, and signed with the maintainer's release-signing SSH key, which also
+  signs the seals.
 
 A host keeps a release as a git checkout in `/opt/image-backup` and runs it through the symlink
 `/usr/local/sbin/image-backup`. image-backup ships no updater.
@@ -98,7 +100,7 @@ A host keeps a release as a git checkout in `/opt/image-backup` and runs it thro
    - The `git merge-base` command names `refs/remotes/origin/main` in full, because git would read
      a tag named `origin/main` before the branch.
 
-   **A release up to 3.2.0** has no seal. Verify its own tag instead, here for `v3.2.0`:
+   **A release up to 3.2.0**: verify its own tag in place of a seal, here for `v3.2.0`:
 
    ```bash
    cd /opt/image-backup &&
@@ -134,8 +136,10 @@ Then set up the nightly run: [the README, Use it](../README.md#use-it).
    ```
 
    A fetch that fails with `would clobber existing tag` means that a tag moved on GitHub, which a
-   published release's tag and a seal never do. Stop, do not install your copy of that tag, and ask
-   the maintainer.
+   published release's tag and a seal must never do
+   ([SECURITY.md, Release checks](../SECURITY.md#release-checks) and
+   [Sealed releases](../SECURITY.md#sealed-releases)). Stop, do not install your copy of that tag,
+   and ask the maintainer.
 
 3. Verify the new release as in [step 4 of the install](#install-from-a-release), with `v3.3.0`.
 
@@ -151,7 +155,8 @@ Then set up the nightly run: [the README, Use it](../README.md#use-it).
      the script under a running backup. While a backup runs, it exits 1 and changes nothing; try
      again later.
    - `bash -n` checks the syntax.
-   - `-h` runs the script as a smoke test without root, the lock or the log.
+   - `-h` runs the script as a smoke test without root, the lock or the log, as
+     [the stable interface](logging.md#the-stable-interface) promises.
    - `--version` prints the new version, here `image-backup 3.3.0`.
 
 5. After the next night, check that the log ends with `Backup finished successfully`. `-h` stops

@@ -9,6 +9,12 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 
 ## [Unreleased]
 
+### Changed
+
+- README, CONTRIBUTING, SECURITY and the pages under `docs/` say each fact in one place, and the
+  others link to it. The install steps, not every host, are what take only signed releases, as
+  `SECURITY.md`, Sealed releases, says.
+
 ## [3.2.2] - 2026-12-20
 
 ### Changed
