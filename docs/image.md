@@ -51,8 +51,9 @@ about 1.6 % of it, is not counted. So a grow leaves a little less free than that
 more than the reserve. Nothing ever makes the image smaller.
 
 On most nights the copy writes a few hundred MB, and the reserve decides. After a weekly
-generation is recycled, the copy goes into a file some weeks old and writes far more; the grow
-makes room for it. With the default reserve a grow adds more than 4 GiB and takes a minute or two.
+generation is recycled, the copy goes into a file about N weeks old, N being what `-k` keeps. It
+then writes far more, and the grow makes room for it. With the default reserve a grow adds more
+than 4 GiB and takes a minute or two.
 
 A grow takes four steps, each logged:
 
@@ -309,8 +310,8 @@ at the next run. With `-k 0` the generations that exist stay until you remove th
 Once N or more generations exist, the run copies nothing:
 
 1. The finished image itself becomes the new generation, through a hard link under its dated name.
-2. The oldest generation is renamed to the image's name. The next run brings that one up to date,
-   which takes as long as a week's changes.
+2. The oldest generation, about N weeks old, is renamed to the image's name. The next run brings
+   that one up to date, which takes as long as N weeks of changes.
 
 The image's name never goes missing. A run stopped between the two steps leaves the image with a
 second name, which the next run sees and completes with a `WARN`. If the image has a second name that

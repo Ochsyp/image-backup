@@ -135,9 +135,11 @@ Then set up the nightly run: [the README, Use it](../README.md#use-it).
    sudo git -C /opt/image-backup fetch --tags origin
    ```
 
-   A fetch that fails with `would clobber existing tag` means that a tag moved on GitHub, which
-   must never happen ([SECURITY.md, Release checks](../SECURITY.md#release-checks)). Stop, do not
-   install your copy of that tag, and ask the maintainer.
+   A fetch that fails with `would clobber existing tag` means that a tag moved on GitHub, which a
+   published release's tag and a seal must never do
+   ([SECURITY.md, Release checks](../SECURITY.md#release-checks) and
+   [Sealed releases](../SECURITY.md#sealed-releases)). Stop, do not install your copy of that tag,
+   and ask the maintainer.
 
 3. Verify the new release as in [step 4 of the install](#install-from-a-release), with `v3.3.0`.
 

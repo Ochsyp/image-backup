@@ -97,7 +97,7 @@ The `VERSION=` line in `image-backup` is not among them: `sh .github/standard/bi
   | `IB_PROC_MOUNTS` | the mount table |
   | `IB_LOCKFILE` | the lock file |
   | `IB_TODAY` | the date that names and ages the weekly generations |
-  | `IB_TTY` | each log line written to stdout, as on a terminal; under bats stdout is none |
+  | `IB_TTY` | each log line written to stdout, as on a terminal; under bats stdout is not a terminal |
   | `IB_FREEZE_MAX` | the seconds after which the `--freeze-copy` watchdog thaws, 600 by default |
 
 

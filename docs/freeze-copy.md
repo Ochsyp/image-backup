@@ -16,8 +16,8 @@ Name the file in root's crontab line, for example:
 0 3 * * * /usr/local/sbin/image-backup --freeze-copy /srv/app/app-data.img /mnt/backup/pi.img
 ```
 
-It needs `fsfreeze` and `setsid` from `util-linux`. The README gives the option's form in
-[Use it](../README.md#use-it).
+`--freeze-copy` needs `fsfreeze` and `setsid` from `util-linux`. The README gives the option's
+form in [Use it](../README.md#use-it).
 
 ## How the file is copied
 
