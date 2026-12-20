@@ -40,6 +40,7 @@ mountpoint -q <TMP>/run/mnt
 df --output=used -B1 -- <ABOVE-TMP>
 blockdev --getsize64 /dev/nvme0n1
 df --output=avail -B1 -- <TMP>
+du -B1 -- <TMP>/pi.img
 losetup -d /dev/loop0
 udevadm settle --timeout=10
 losetup -j <TMP>/pi.img

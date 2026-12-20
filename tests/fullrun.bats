@@ -708,10 +708,11 @@ EOF
 }
 
 # The first driver's size_image only logs an error, as a step that fails without stopping the
-# run does. The five copies are more than the default -k 3 keeps. The grep counts the rotation's
-# commands, not the df and du of the run summary.
+# run does. The five copies are more than the default -k 3 keeps. after_trim counts the rotation's
+# commands, not the df and du of the size check before the copy or of the run summary.
 @test "A run that logged an error, or one with -k 0, makes and removes no weekly copy" {
     local copies rotation='^(df --output=avail -B1 |du -B1 |cp |stat -c %u -- )'
+    after_trim() { awk '/^fstrim /{ seen = 1 } seen' "$STUB_LOG"; }
     use_driver <<'EOF'
 size_image() { error "Size check failed under test"; }
 EOF
@@ -720,9 +721,10 @@ EOF
     copies="$(weekly_copies)"
     nightly_run
     [ "$status" -eq 1 ]
+    grep -q '^fstrim ' "$STUB_LOG"
     assert_log ERROR "Backup completed with 1 error(s); withholding the success line"
     refute_log "Backup finished successfully"
-    [ "$(grep -cE "$rotation" "$STUB_LOG")" -eq 0 ]
+    [ "$(after_trim | grep -cE "$rotation")" -eq 0 ]
     assert_text_equal "$(weekly_copies)" "$copies"
     # Kept, because the image did not pass its check without an error.
     [ -e "$BATS_TEST_TMPDIR/pi.img.inprogress" ]
@@ -731,8 +733,9 @@ EOF
     : > "$STUB_LOG"
     run_script -k 0 -o "--exclude=/srv/app/data.img" "$BATS_TEST_TMPDIR/pi.img"
     [ "$status" -eq 0 ]
+    grep -q '^fstrim ' "$STUB_LOG"
     [[ "$(normalized_script_log)" == *$'\n[INFO]  [TS] Image <TMP>/pi.img passed verification\n[INFO]  [TS] Run summary: '*$'\n[INFO]  [TS] Backup finished successfully' ]]
-    [ "$(grep -cE "$rotation" "$STUB_LOG")" -eq 0 ]
+    [ "$(after_trim | grep -cE "$rotation")" -eq 0 ]
     assert_text_equal "$(weekly_copies)" "$copies"
 }
 

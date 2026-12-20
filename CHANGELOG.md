@@ -11,6 +11,9 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 
 ### Fixed
 
+- A backup disk too full for the copy stops the run with exit 1 before the copy and before any
+  grow. The copy failed part-way before
+  ([Room on the backup disk](docs/image.md#room-on-the-backup-disk)).
 - [docs/image.md](docs/image.md), How the copy treats files, said a copy that stops midway leaves
   every file whole. rsync writes in place, so it can leave the files it was writing half written;
   the run marker and the newest generation cover that.

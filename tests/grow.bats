@@ -4,7 +4,8 @@
 #
 # Calls the functions that keep the image at its size against the stateful stubs from
 # helpers.bash: the size check and the grow, the finish of a grow an earlier run was cut off in,
-# the cap at the host's disk, the run marker, the trim, and the sizing of a new image with -i.
+# the cap at the host's disk, the check that the backup disk holds the copy, the run marker, the
+# trim, and the sizing of a new image with -i.
 # The stubs keep the image's size, its partition table and its root filesystem in $STUB_STATE,
 # so each step sees what the one before it left. Each call runs inside bats `run`, so an
 # err_exit ends that subshell, not the test.
@@ -119,8 +120,9 @@ EOF
 }
 
 # The backup disk has 4 GiB free, less than the 16384 MB the copy's grow needs: an ERROR before the
-# copy, which goes ahead in the room there is.
-@test "size_image logs an ERROR before the copy and grows nothing when the backup disk cannot hold what the copy will write" {
+# copy. The image is fully allocated, so the copy takes no new room there and goes ahead in the
+# room the image has.
+@test "size_image logs an ERROR before the copy and grows nothing when the backup disk cannot hold the grow, and a fully allocated image's copy goes on" {
     mkdispatch rsync <<'EOF'
     *--dry-run*) printf '%s\n' 'Total transferred file size: 21,474,836,480 bytes' ;;
 EOF
@@ -128,12 +130,173 @@ EOF
     '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 4294967296 ;;
     '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
 EOF
+    seed_alloc "$FIXTURE_IMAGE_BYTES"
     run size_errors_then_print
     [ "$status" -eq 0 ]
     [ "$output" = "0 8192 1" ]
     assert_log ERROR "The root filesystem of $IMGFILE has 8192 MB free, less than the 20480 MB the copy will write plus the reserve of 4096 MB, but $BATS_TEST_TMPDIR has only 4096 MB free, less than the 16384 MB a grow adds; not growing it"
+    [ "$(script_log_count ERROR)" -eq 1 ]
     [ "$(grep -cE '^(truncate|sfdisk --quiet|resize2fs) ' "$STUB_LOG")" -eq 0 ]
+    [ "$(normalized_stub_log | grep -c '^df --output=avail')" -eq 1 ]
     assert_loops_detached
+}
+
+# Have du report that the image takes BYTES on the backup disk; the rest of its stat size is holes.
+seed_alloc() {
+    mkdispatch du <<EOF
+    '-B1 -- '*) printf '%s\t%s\n' $1 "\$3" ;;
+EOF
+}
+
+# The fixture image is sparse: about 39937 MB of its 44034 MB are holes. A copy of 20480 MB lands
+# in them, and the backup disk has 4096 MB free.
+@test "size_image stops the run before the copy when the backup disk has less free than the copy may newly take" {
+    mkdispatch rsync <<'EOF'
+    *--dry-run*) printf '%s\n' 'Total transferred file size: 21,474,836,480 bytes' ;;
+EOF
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 4294967296 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    run size_image
+    [ "$status" -eq 1 ]
+    assert_log ERROR "$BATS_TEST_TMPDIR has only 4096 MB free, less than the 20480 MB the copy into $IMGFILE may newly take there; stopping before the copy"
+    # The grow is refused first, as before; nothing changes the image.
+    [ "$(script_log_count ERROR)" -eq 2 ]
+    [ "$(grep -cE '^(truncate|sfdisk --quiet|e2fsck|resize2fs) ' "$STUB_LOG")" -eq 0 ]
+    [ "$(normalized_stub_log | grep -c '^df --output=avail')" -eq 1 ]
+    [ "$(normalized_stub_log | grep -c '^du -B1 -- <TMP>/pi.img$')" -eq 1 ]
+}
+
+# Writes into blocks the image file already has take no new room: only its holes can, so the check
+# counts no more than them. Here 2048 MB are holes and the copy writes 20480 MB.
+@test "size_image lets the copy go on when the backup disk holds the image's holes, though less than the copy writes" {
+    mkdispatch rsync <<'EOF'
+    *--dry-run*) printf '%s\n' 'Total transferred file size: 21,474,836,480 bytes' ;;
+EOF
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 2147483648 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    seed_alloc $(( FIXTURE_IMAGE_BYTES - 2147483648 ))
+    run size_errors_then_print
+    [ "$status" -eq 0 ]
+    [ "$output" = "0 8192 1" ]
+    [ "$(script_log_count ERROR)" -eq 1 ]
+
+    # One byte less free than the holes stops it.
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 2147483647 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    rm -f "$SCRIPT_LOG"
+    run size_image
+    [ "$status" -eq 1 ]
+    assert_log ERROR "$BATS_TEST_TMPDIR has only 2047 MB free, less than the 2048 MB the copy into $IMGFILE may newly take there; stopping before the copy"
+}
+
+# A grow adds holes the copy may fill, so they count once the grow will go ahead: 2048 MB of holes
+# and the 16384 MB of the grow, against a copy of 20480 MB.
+@test "size_image counts the room a grow adds, and stops before the grow when the backup disk cannot hold the copy" {
+    mkdispatch rsync <<'EOF'
+    *--dry-run*) printf '%s\n' 'Total transferred file size: 21,474,836,480 bytes' ;;
+EOF
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 17179869184 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    seed_alloc $(( FIXTURE_IMAGE_BYTES - 2147483648 ))
+    run size_image
+    [ "$status" -eq 1 ]
+    assert_log ERROR "$BATS_TEST_TMPDIR has only 16384 MB free, less than the 18432 MB the copy into $IMGFILE may newly take there; stopping before the copy"
+    [ "$(script_log_count ERROR)" -eq 1 ]
+    [ "$(grep -cE '^(truncate|sfdisk --quiet|e2fsck|resize2fs) ' "$STUB_LOG")" -eq 0 ]
+    run grep -F 'growing the image' "$SCRIPT_LOG"
+    [ "$status" -eq 1 ]
+}
+
+# The same night with 18432 MB free: the holes and the grow fit, and the grow goes ahead.
+@test "size_image grows the image when the backup disk holds the image's holes and the grow" {
+    mkdispatch rsync <<'EOF'
+    *--dry-run*) printf '%s\n' 'Total transferred file size: 21,474,836,480 bytes' ;;
+EOF
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 19327352832 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    seed_alloc $(( FIXTURE_IMAGE_BYTES - 2147483648 ))
+    run size_errors_then_print
+    [ "$status" -eq 0 ]
+    [ "$output" = "16384 24576 0" ]
+    assert_loops_detached
+}
+
+# Nothing has written to the image when the check stops the run, so a marker this run made goes,
+# and the next run is an ordinary one; a marker an earlier, cut-off run left stays.
+@test "size_image removes the marker this run made when it stops before the copy, and keeps one an earlier run left" {
+    mkdispatch rsync <<'EOF'
+    *--dry-run*) printf '%s\n' 'Total transferred file size: 21,474,836,480 bytes' ;;
+EOF
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 4294967296 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    MARKER="$IMGFILE.inprogress"
+    touch "$MARKER"
+    RECOVER=FALSE
+    run size_image
+    [ "$status" -eq 1 ]
+    assert_log ERROR "$BATS_TEST_TMPDIR has only 4096 MB free, less than the 20480 MB the copy into $IMGFILE may newly take there; stopping before the copy"
+    [ ! -e "$MARKER" ]
+
+    # The stopped run left its loop device attached, as only the run's cleanup detaches it.
+    stub_init
+    rm -f "$SCRIPT_LOG"
+    touch "$MARKER"
+    RECOVER=TRUE
+    run size_image
+    [ "$status" -eq 1 ]
+    assert_log ERROR "$BATS_TEST_TMPDIR has only 4096 MB free, less than the 20480 MB the copy into $IMGFILE may newly take there; stopping before the copy"
+    [ -f "$MARKER" ]
+}
+
+# The check needs what the copy will write: -g 0 measures nothing, and a failed measurement
+# leaves NEED_MB empty. Free space or an allocation that cannot be read skips it with a WARN.
+@test "size_image checks no room when nothing was measured, and warns and goes on when it cannot read the room" {
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 0 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    RESERVE=0
+    run size_then_print
+    [ "$status" -eq 0 ]
+    run grep -E '^(du|df --output=avail) ' "$STUB_LOG"
+    [ "$status" -eq 1 ]
+
+    RESERVE=4096
+    mkdispatch rsync <<'EOF'
+    *--dry-run*) exit 12 ;;
+EOF
+    run size_then_print
+    [ "$status" -eq 0 ]
+    run grep -E '^(du|df --output=avail) ' "$STUB_LOG"
+    [ "$status" -eq 1 ]
+
+    mkdispatch rsync <<'EOF'
+    *--dry-run*) printf '%s\n' 'Total transferred file size: 21,474,836,480 bytes' ;;
+EOF
+    mkdispatch df <<'EOF'
+    '--output=avail -B1 -- '*) printf '%s\n' '     Avail' 412316860416 ;;
+    '--output=used -B1 -- /') printf '%s\n' '      Used' 42949672960 ;;
+EOF
+    mkdispatch du <<'EOF'
+    '-B1 -- '*) exit 1 ;;
+EOF
+    rm -f "$SCRIPT_LOG"
+    run size_errors_then_print
+    [ "$status" -eq 0 ]
+    [ "$output" = "16384 24576 0" ]
+    assert_log WARN "Cannot read the free space in $BATS_TEST_TMPDIR or the space $IMGFILE takes there; not checking that the copy fits on the backup disk"
 }
 
 # A total above what / takes comes from sparse files, which --sparse keeps sparse in the image.

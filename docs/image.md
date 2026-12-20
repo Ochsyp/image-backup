@@ -36,7 +36,8 @@ needs room for the new files while the old ones are still there.
 - The dry run reads every file's metadata on both sides once more. So it adds to `grow_s` about the
   time rsync needs to list the files; the `INFO` line of the measurement gives its seconds.
 - `-g 0` neither measures nor starts a grow; it still finishes one that a cut-off run left. A copy
-  that does not fit then fails with rsync's error.
+  that does not fit then fails with rsync's error, and nothing checks the
+  [room on the backup disk](#room-on-the-backup-disk).
 
 ### When and how much the image grows
 
@@ -80,11 +81,41 @@ Either way the run:
 
 - logs an `ERROR` before the copy, which names what the copy will write when that is what the
   grow was for;
-- copies into the room there is;
+- copies into the room there is, unless the backup disk cannot hold the copy
+  ([Room on the backup disk](#room-on-the-backup-disk));
 - withholds the success line, so a monitor sees it.
 
 The image is left as it was, so the next run has nothing to recover. Move data off the host, give
 the image a larger disk to restore to, or free room on the backup disk.
+
+### Room on the backup disk
+
+Before the copy, and before a grow, the run checks that the backup disk can hold what the copy may
+newly take there. The image is sparse: a write takes new room only where the file has a hole, and a
+block the file already has is rewritten in place. So the copy may newly take what it will write,
+but no more than the image file's holes and what a grow about to run adds.
+
+That figure is an upper bound, so the check can stop a copy that would have fitted
+([What the run measures](#what-the-run-measures)). A changed file counts whole though only its
+changed blocks are written, and new files can land on blocks the image already has.
+
+When the backup disk has less free than that, the run:
+
+- logs `ERROR` `DIR has only N MB free, less than the M MB the copy into IMAGE may newly take there;
+  stopping before the copy`;
+- exits 1 before the copy and before a new grow, so the image stays as it was, unless this run
+  first finished a grow that a cut-off run left;
+- removes the image's `.inprogress` marker if this run made it and wrote nothing to the image, so
+  the next run is an ordinary one. Any other marker stays.
+
+Free room on the backup disk, or exclude more with `-o`, then run again.
+
+- The check needs what the copy will write. So it does not run with `-g 0`, on the run with `-i`
+  that makes the image, or when the dry run fails.
+- A free space or an image size on the backup disk that cannot be read logs a `WARN`, and the run
+  goes on without the check.
+- On a filesystem that copies on write, such as Btrfs, a block rewritten in place can take new room
+  too. The check does not count that.
 
 ### The size of a new image
 
