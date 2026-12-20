@@ -40,8 +40,9 @@
 # =======================================================
 #                    GLOBAL SETTINGS
 # =======================================================
-# The release version in X.Y.Z form; only a release changes it. tools/release-meta reads
-# this line as text rather than running the script, so it stays one plain assignment.
+# The release version in X.Y.Z form; only a release changes it. The standard's release-prepare
+# writes this line and standard-check (VERSION_COPY) matches it to VERSION, both as text, so it
+# stays one plain assignment.
 VERSION="3.2.1"
 LOGFILE="${IB_LOGFILE:-/var/log/image-backup.log}"
 # The root rsync's --log-file, one line per path it changes, so the log itself gets only the
@@ -1260,9 +1261,9 @@ backup() {
     # among them, so the restored system matches the host. --inplace with --no-whole-file writes
     # only the changed blocks of a changed file into its old copy, so a large file that changes a
     # little needs no room in the image for a second copy; --sparse keeps holes as holes, which
-    # keeps the .img sparse; --one-file-system stops the copy at the edges of /. Without
-    # --partial an interrupted transfer leaves no stray partial file, and without
-    # --ignore-errors an I/O error on the source turns rsync's deletions off.
+    # keeps the .img sparse; --one-file-system stops the copy at the edges of /. --inplace implies
+    # --partial, so a cut leaves the file being written half updated in the image; the run marker
+    # covers that. Without --ignore-errors an I/O error on the source turns rsync's deletions off.
     mark=$SECONDS
     run_logged RSYNC rsync -aHAX --numeric-ids --sparse --inplace --no-whole-file --one-file-system \
         --delete-delay "${checksum[@]}" --stats --log-file="$RSYNC_LIST" "${FILTERS[@]}" / "$MNTPATH/"

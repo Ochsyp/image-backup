@@ -67,7 +67,7 @@ ShellCheck findings must not grow beyond `tests/shellcheck-baseline.txt`, and th
 `git tag --list 'v*' | .github/standard/bin/release-meta check`, the standard's tool, checks that
 these agree:
 
-- the `VERSION` file and the `VERSION=` line in `image-backup`;
+- the `VERSION` file;
 - the version sections and links in `CHANGELOG.md`;
 - the release tags.
 
@@ -78,6 +78,10 @@ It prints `version=`, `latest=` and `state=` lines, or exits 1 with one line per
 - With `--release vX.Y.Z` it also requires that release: `VERSION` is X.Y.Z, the tag is among the
   tags read, `[Unreleased]` is empty and the version's section has notes.
 - `release-meta notes X.Y.Z` prints the body of that version's section.
+
+The `VERSION=` line in `image-backup` is not among them: `sh .github/standard/bin/standard-check
+--local` checks it against `VERSION`, through `VERSION_COPY` in `.github/standard.conf`.
+`tests/interface.bats` holds the script to exactly one such line.
 
 ### How the script meets the stubs
 

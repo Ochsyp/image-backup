@@ -327,8 +327,11 @@ line and exits 1, although the image itself is complete.
 - **What it keeps.** The root pass, `rsync -aHAX --numeric-ids`, copies hard links, ACLs and
   extended attributes, file capabilities among them, and keeps numeric owner and group ids. So a
   restored system matches the host.
-- **No half files.** It keeps no partly transferred file: a copy that stops midway leaves the
-  image's previous version of that file whole.
+- **A copy that stops midway.** rsync writes each changed file in place, so a cut leaves the
+  image a mix of old and new files, and the files rsync was writing half written. The image keeps
+  its `.inprogress` marker, and the next run checks it and compares every file's contents
+  ([A run that stops midway](#a-run-that-stops-midway)). Until a run finishes, restore from the
+  newest generation ([Restore it](../README.md#restore-it)).
 - **I/O errors.** It never runs with `--ignore-errors`. So after an I/O error on the host, rsync
   deletes nothing from the image; it then exits 23, and the run stops with exit 1.
 - **Files in use** are copied live
