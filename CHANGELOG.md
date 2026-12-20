@@ -9,6 +9,14 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 
 ## [Unreleased]
 
+### Fixed
+
+- [docs/image.md](docs/image.md), How the copy treats files, said a copy that stops midway leaves
+  every file whole. rsync writes in place, so it can leave the files it was writing half written;
+  the run marker and the newest generation cover that.
+- [docs/testing.md](docs/testing.md) names `standard-check` (`VERSION_COPY`), not `release-meta`,
+  as the check of the script's `VERSION=` line.
+
 ## [3.2.1] - 2026-12-19
 
 ### Added
