@@ -9,21 +9,22 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 
 ## [Unreleased]
 
+## [3.2.2] - 2026-12-20
+
 ### Changed
 
-- `tests/lint.bats` holds `image-backup` to no ShellCheck findings, as it already held `ci/`. The
-  stale baseline `tests/shellcheck-baseline.txt` is removed.
+- The tests hold `image-backup` to no ShellCheck findings, as they already held `ci/`. The stale
+  baseline that allowed two kinds of finding, `tests/shellcheck-baseline.txt`, is removed.
 
 ### Fixed
 
-- A backup disk too full for the copy stops the run with exit 1 before the copy and before any
-  grow. The copy failed part-way before
-  ([Room on the backup disk](docs/image.md#room-on-the-backup-disk)).
-- [docs/image.md](docs/image.md), How the copy treats files, said a copy that stops midway leaves
-  every file whole. rsync writes in place, so it can leave the files it was writing half written;
-  the run marker and the newest generation cover that.
-- [docs/testing.md](docs/testing.md) names `standard-check` (`VERSION_COPY`), not `release-meta`,
-  as the check of the script's `VERSION=` line.
+- A backup disk too full for the copy now stops the run with an `ERROR` and exit 1, before the copy
+  and before any grow. The copy used to run out of room part-way through (`docs/image.md`, Room
+  on the backup disk).
+- `docs/image.md` no longer says that a copy that stops midway leaves every file whole. rsync
+  writes in place, so it can leave the files it was writing half written.
+- `docs/testing.md` names `standard-check` (`VERSION_COPY`), not `release-meta`, as the check of
+  the script's `VERSION=` line.
 
 ## [3.2.1] - 2026-12-19
 
@@ -63,6 +64,7 @@ new.
 - The README, CONTRIBUTING and SECURITY are shorter and plainer, with tables, lists and diagrams.
 - Repository standard 2.2.2, for a public repository.
 
-[Unreleased]: https://github.com/Ochsyp/image-backup/compare/v3.2.1...HEAD
+[Unreleased]: https://github.com/Ochsyp/image-backup/compare/v3.2.2...HEAD
+[3.2.2]: https://github.com/Ochsyp/image-backup/compare/v3.2.1...v3.2.2
 [3.2.1]: https://github.com/Ochsyp/image-backup/compare/v3.2.0...v3.2.1
 [3.2.0]: https://github.com/Ochsyp/image-backup/releases/tag/v3.2.0
