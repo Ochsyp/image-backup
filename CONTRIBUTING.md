@@ -233,6 +233,7 @@ or edits or deletes a published one.
     `image-backup-release.json`.
   - The files that `.gitattributes` marks `export-ignore` stay out: the tests, `ci/`, `.github/`,
     `.githooks/`, `CONTRIBUTING.md`, `docs/writing.md` and the dotfiles.
+  - The archive is attested in this public repository.
 - **Where it is installed, and what a host checks.** [docs/install.md](docs/install.md) says both.
   The archive is for reading and for other installs; a host does not need it.
 - **The hold.** A sealed release that a host must not install is held on the host:

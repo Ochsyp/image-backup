@@ -21,7 +21,7 @@ reviewed and sealed. A release is:
 
 - a GitHub release `vX.Y.Z` of this repository that the maintainer published and did not mark as
   a pre-release;
-- from 3.2.1 on, sealed with the tag `seal/vX.Y.Z` that
+- from 3.2.1 on, sealed with the tag `seal/vX.Y.Z`, with the message `image-backup vX.Y.Z`, that
   [SECURITY.md, Sealed releases](../SECURITY.md#sealed-releases) describes. The seal, not the tag
   `vX.Y.Z`, carries the maintainer's signature, and these steps install such a release only once
   its seal verifies;
@@ -135,9 +135,9 @@ Then set up the nightly run: [the README, Use it](../README.md#use-it).
    sudo git -C /opt/image-backup fetch --tags origin
    ```
 
-   A fetch that fails with `would clobber existing tag` means that a tag moved on GitHub, which a
-   published release's tag and a seal never do. Stop, do not install your copy of that tag, and ask
-   the maintainer.
+   A fetch that fails with `would clobber existing tag` means that a tag moved on GitHub, which
+   must never happen ([SECURITY.md, Release checks](../SECURITY.md#release-checks)). Stop, do not
+   install your copy of that tag, and ask the maintainer.
 
 3. Verify the new release as in [step 4 of the install](#install-from-a-release), with `v3.3.0`.
 
@@ -153,7 +153,8 @@ Then set up the nightly run: [the README, Use it](../README.md#use-it).
      the script under a running backup. While a backup runs, it exits 1 and changes nothing; try
      again later.
    - `bash -n` checks the syntax.
-   - `-h` is the smoke test that [the stable interface](logging.md#the-stable-interface) promises.
+   - `-h` runs the script as a smoke test without root, the lock or the log, as
+     [the stable interface](logging.md#the-stable-interface) promises.
    - `--version` prints the new version, here `image-backup 3.3.0`.
 
 5. After the next night, check that the log ends with `Backup finished successfully`. `-h` stops
@@ -162,7 +163,8 @@ Then set up the nightly run: [the README, Use it](../README.md#use-it).
 ## Roll back
 
 1. Pick the highest earlier version that the Releases page lists as published and not marked as
-   a pre-release. Read the release notes of every version you roll back across, as for an update.
+   a pre-release. Read the release notes of every version you roll back across: a major version
+   lists under Migration what changed for hosts.
 2. Verify it as in [step 4 of the install](#install-from-a-release).
 3. Before the checkout, take every option out of root's crontab line (`sudo crontab -e`) that the
    older version does not know. It would end every night's run with exit 64 and no backup. The

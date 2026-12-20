@@ -60,7 +60,7 @@ summary, and exits:
 
 - 75 when the image has other names than a weekly copy's, or its disk does not keep root's owner
   and mode `0600` on it;
-- 1 for any other step, such as a failed copy ([Exit status](docs/logging.md#exit-status)).
+- 1 for any other step, such as a failed copy of `/` ([Exit status](docs/logging.md#exit-status)).
 
 ## What you need
 
@@ -152,8 +152,8 @@ Limits on the arguments:
 
 ### Create the image once
 
-Mount the backup disk first, as [What you need](#what-you-need) says. Then run `-i` once by hand,
-as root, with the path of the image to create:
+Mount the backup disk first, with the options in [What you need](#what-you-need). Then run `-i`
+once by hand, as root, with the path of the image to create:
 
 ```bash
 sudo /usr/local/sbin/image-backup -o "--exclude=/srv/app/data.img" -i /mnt/backup/pi.img

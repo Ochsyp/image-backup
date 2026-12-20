@@ -13,8 +13,9 @@ After each copy, image-backup checks the finished image without writing to it. T
 
 The run checks the host and the target, and exits 75 on the first problem:
 
-- The host's system disk must be as [the README, What you need](../README.md#what-you-need) asks,
-  with valid GUIDs for both PARTUUIDs and the PTUUID.
+- The host's boot and root partitions must lie on one disk, the system disk that
+  [the README, What you need](../README.md#what-you-need) describes, with valid GUIDs for both
+  PARTUUIDs and the PTUUID.
 - The image path must end in a file name and must not be a symlink.
 - Its directory must exist, and must not lie on the host's root or boot partition or on a loop
   device. So an unmounted backup disk stops the run instead of filling the root filesystem.
@@ -28,7 +29,7 @@ The run checks the host and the target, and exits 75 on the first problem:
 
 The run attaches each partition read-only to a loop device of its own, at the partition's offset
 and size and without a partition scan. So no partition node or PARTUUID of the image reaches
-udev. It mounts both filesystems where a backup mounts them. The checks run in this
+udev. It mounts both filesystems read-only where a backup mounts them. The checks run in this
 order:
 
 1. **Partition table.** `sgdisk -v` must report `No problems found`.
@@ -110,8 +111,7 @@ The image stays as the backup left it. A `WARN` changes nothing.
 
 `e2fsck -f` reads all of the root filesystem's metadata, so the verification adds to the time of
 each run; `verify_s` in the run summary shows how much. An exit through an error or a signal during
-the verification cleans up as [Exit status](logging.md#exit-status) says, and the next run releases
-what a killed one left.
+the verification cleans up as [Exit status](logging.md#exit-status) says.
 
 ## Repairing the boot filesystem
 

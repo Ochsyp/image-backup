@@ -69,7 +69,8 @@ How the seal protects the hosts:
 
 - **Root-only image.** The run keeps the image and the generations it makes readable by root only,
   where the filesystem keeps Unix owners and modes
-  ([Owner and mode of the image](docs/image.md#owner-and-mode-of-the-image)).
+  ([Owner and mode of the image](docs/image.md#owner-and-mode-of-the-image),
+  [Copies](docs/image.md#copies)).
 - **Root-only folders.** It refuses a directory for them that anyone but root can change, or
   replace through a directory above it
   ([Where the image lives](docs/image.md#where-the-image-lives)).

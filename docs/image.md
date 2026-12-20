@@ -126,9 +126,9 @@ of [What the run measures](#what-the-run-measures). rsync counts a sparse file a
 while the copy keeps its holes.
 
 Either size is cut, with a `WARN`, to the largest that keeps the image within the host's own
-disk, so that it can be restored to it. The reserve then starts smaller, and the first grows are
-refused until data leaves the host. When even the copy and its tenth do not fit, `-i` stops with
-an `ERROR` and creates nothing.
+disk ([A grow that is refused](#a-grow-that-is-refused) says why). The reserve then starts
+smaller, and the first grows are refused until data leaves the host. When even the copy and its
+tenth do not fit, `-i` stops with an `ERROR` and creates nothing.
 
 ### What -i lays out
 
@@ -194,7 +194,8 @@ image with `.inprogress` added, such as `/mnt/backup/pi.img.inprogress`.
 
 A run that finds the marker:
 
-1. logs a `WARN`, because the last run stopped while the image was half updated;
+1. logs a `WARN`, because the last run stopped while the image was half updated: a mix of old and
+   new files, with the files rsync was writing half written;
 2. checks the root filesystem with `e2fsck -f -y` before it mounts it;
 3. has rsync compare the contents of every file rather than only their sizes and dates. A file
    that rsync was updating in place can keep its old size and date. That copy reads every file
@@ -351,10 +352,9 @@ line and exits 1, although the image itself is complete.
 - **What it keeps.** The root pass, `rsync -aHAX --numeric-ids`, copies hard links, ACLs and
   extended attributes, file capabilities among them, and keeps numeric owner and group ids. So a
   restored system matches the host.
-- **A copy that stops midway** leaves the image a mix of old and new files, and the files rsync
-  was writing half written. The next run recovers it
-  ([A run that stops midway](#a-run-that-stops-midway)); [Restore it](../README.md#restore-it) says
-  which file to restore until then.
+- **A copy that stops midway**: [A run that stops midway](#a-run-that-stops-midway) says what it
+  leaves and how the next run recovers it, and [Restore it](../README.md#restore-it) which file to
+  restore until then.
 - **I/O errors.** It never runs with `--ignore-errors`. So after an I/O error on the host, rsync
   deletes nothing from the image; it then exits 23, and the run stops with exit 1.
 - **Files in use**: [the README, What can go wrong](../README.md#what-can-go-wrong) says how they

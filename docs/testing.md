@@ -57,7 +57,8 @@ committing it.
 ### ShellCheck
 
 `image-backup`, the scripts under `ci/` and the container helpers must have no ShellCheck
-findings.
+findings. What happens without `shellcheck` on PATH is in
+[CONTRIBUTING.md, Checks](https://github.com/Ochsyp/image-backup/blob/main/CONTRIBUTING.md#checks).
 
 ### Release metadata
 
@@ -96,11 +97,9 @@ The `VERSION=` line in `image-backup` is not among them: `sh .github/standard/bi
   | `IB_PROC_MOUNTS` | the mount table |
   | `IB_LOCKFILE` | the lock file |
   | `IB_TODAY` | the date that names and ages the weekly generations |
-  | `IB_TTY` | each log line written to stdout, as on a terminal |
+  | `IB_TTY` | each log line written to stdout, as on a terminal; under bats stdout is none |
   | `IB_FREEZE_MAX` | the seconds after which the `--freeze-copy` watchdog thaws, 600 by default |
 
-- **stdout.** Under bats stdout is no terminal, so a run writes no log line there unless a test
-  sets `IB_TTY`.
 
 - **What is stubbed.** `flock`, `renice` and `ionice` are stubbed like the disk tools. Text and
   file tools such as `awk`, `sed`, `mkdir`, `chmod` and `chgrp` stay real.
