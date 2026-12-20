@@ -874,17 +874,19 @@ measure_need() {
 # than that plus RESERVE, until twice RESERVE or what the copy will write plus RESERVE is free,
 # whichever is more, rounded up to a whole GiB. A grow that would make the image larger than the
 # host's own disk, or add more than the backup disk has free, is refused with an ERROR before the
-# copy, counted in SIZE_ERRORS, and the copy goes ahead in the room there is. Sets GROWN_MB,
-# NEED_MB, FS_CLEAN and FS_CHECKED, and leaves nothing attached or mounted. err_exits when a step
-# fails.
+# copy, counted in SIZE_ERRORS, and the copy goes ahead in the room there is. With what the copy
+# will write measured, check_room stops the run before any grow when the backup disk cannot hold
+# the copy. Sets GROWN_MB, NEED_MB, FS_CLEAN and FS_CHECKED, and leaves nothing attached or
+# mounted. err_exits when a step fails.
 size_image() {
-    local add_mb disk_bytes new_bytes target_free short dir="${IMGFILE%/*}" for_copy=0
-    local target=$(( 2 * RESERVE ))
+    local add_mb=0 disk_bytes new_bytes target_free="" short dir="${IMGFILE%/*}" for_copy=0
+    local grow=0 wrote=0 target=$(( 2 * RESERVE ))
     info "Checking the size of $IMGFILE"
     read_geometry
     if table_short; then
         warn "Partition 2 of $IMGFILE ends at sector $P2_END, short of the file's end at sector $FILE_SECTORS; finishing a grow an earlier run was cut off in"
         finish_table
+        wrote=1
     fi
     attach_part 2 rw || err_exit "Could not attach partition 2 of $IMGFILE to read its filesystem"
     fs_info "$PART_DEV"
@@ -893,6 +895,7 @@ size_image() {
     if (( FS_BYTES + GROW_SLACK * 512 < P2_SECTORS * 512 )); then
         warn "The root filesystem of $IMGFILE is smaller than its partition; growing it to fill the partition"
         grow_fs "$PART_DEV"
+        wrote=1
     fi
 
     # What the copy will write must fit beside the stale files it replaces, with the reserve to
@@ -925,18 +928,50 @@ size_image() {
             error "The root filesystem of $IMGFILE has $FS_FREE_MB MB free, less than $short, but $dir has only $(( target_free / ONEMB )) MB free, less than the $add_mb MB a grow adds; not growing it"
             SIZE_ERRORS=$(( SIZE_ERRORS + 1 ))
         else
-            info "The root filesystem of $IMGFILE has $FS_FREE_MB MB free, less than $short; growing the image by $add_mb MB"
-            detach_part_loops || err_exit "Could not detach partition 2 of $IMGFILE before growing it"
-            truncate -s +"${add_mb}M" "$IMGFILE" || err_exit "Could not grow $IMGFILE by $add_mb MB"
-            GROWN_MB="$add_mb"
-            read_geometry
-            finish_table
-            attach_part 2 rw || err_exit "Could not attach partition 2 of $IMGFILE to grow its filesystem"
-            grow_fs "$PART_DEV"
-            info "Grew $IMGFILE by $add_mb MB; its root filesystem has $FS_FREE_MB MB free"
+            grow=1
         fi
     fi
+    # Before the grow, so a copy that cannot fit stops the run with the image as it was.
+    [[ -z "$NEED_MB" ]] || check_room "$target_free" $(( grow * add_mb )) "$wrote"
+
+    if (( grow )); then
+        info "The root filesystem of $IMGFILE has $FS_FREE_MB MB free, less than $short; growing the image by $add_mb MB"
+        detach_part_loops || err_exit "Could not detach partition 2 of $IMGFILE before growing it"
+        truncate -s +"${add_mb}M" "$IMGFILE" || err_exit "Could not grow $IMGFILE by $add_mb MB"
+        GROWN_MB="$add_mb"
+        read_geometry
+        finish_table
+        attach_part 2 rw || err_exit "Could not attach partition 2 of $IMGFILE to grow its filesystem"
+        grow_fs "$PART_DEV"
+        info "Grew $IMGFILE by $add_mb MB; its root filesystem has $FS_FREE_MB MB free"
+    fi
     detach_part_loops || err_exit "Could not detach partition 2 of $IMGFILE after checking its size"
+}
+
+# Stop the run before the copy when the backup disk has less free than the copy may newly take
+# there: what it will write, NEED_MB, but no more than the image file's holes plus the $2 MB a grow
+# about to run adds, since a write into a block the file already has takes no new room. $1 is the
+# free bytes the grow read, or empty to read them here. A reading that fails logs a WARN and skips
+# the check. On the stop, a marker this run made goes when nothing has written to the image yet
+# ($3 is 0), so the next run is an ordinary one.
+check_room() {
+    local avail="$1" grow_mb="$2" wrote="$3" dir="${IMGFILE%/*}" alloc holes take
+    [[ -n "$avail" ]] || avail="$(last_line_of df --output=avail -B1 -- "$dir")"
+    avail="${avail// /}"
+    read -r alloc _ <<< "$(du -B1 -- "$IMGFILE")"
+    if [[ ! "$avail" =~ ^[0-9]{1,15}$ || ! "$alloc" =~ ^[0-9]{1,15}$ ]]; then
+        warn "Cannot read the free space in $dir or the space $IMGFILE takes there; not checking that the copy fits on the backup disk"
+        return 0
+    fi
+    holes=$(( FILE_SECTORS * 512 - alloc ))
+    (( holes > 0 )) || holes=0
+    take=$(( holes + grow_mb * ONEMB ))
+    (( take < NEED_MB * ONEMB )) || take=$(( NEED_MB * ONEMB ))
+    (( avail >= take )) && return 0
+    if [[ "$RECOVER" != TRUE && -n "$MARKER" && "$wrote" == 0 ]]; then
+        rm -f -- "$MARKER" || error "Could not remove $MARKER"
+    fi
+    err_exit "$dir has only $(( avail / ONEMB )) MB free, less than the $(( (take + ONEMB - 1) / ONEMB )) MB the copy into $IMGFILE may newly take there; stopping before the copy"
 }
 
 # =======================================================

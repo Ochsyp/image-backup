@@ -7,8 +7,8 @@
 # real main, run as root's crontab line would run it, with the date stepped through IB_TODAY and
 # -k 1, so that the weekly copy is made in full once and then recycled. The nights depend on each
 # other and run in file order: a first backup, an incremental one, a real grow, the recycling
-# night and the night after it, a run killed with SIGKILL during its root copy, and the night
-# that recovers from it. Only the host check is replaced, with a sparse loop device as the
+# night and the night after it, a run killed with SIGKILL during its root copy, the night
+# that recovers from it, a night on a backup disk too full for the copy, and the night after it. Only the host check is replaced, with a sparse loop device as the
 # host's disk, and rsync is wrapped so that a test can read its arguments and slow the root
 # copy of the killed night. The real host check, real disks and cron's PATH are left to a run on a real Pi.
 # -------------------------------------------------------
@@ -406,4 +406,42 @@ assert_night_in() {
     done
     cmp "$SRC/samesize" "$LOOK$SRC/samesize"
     close_image
+}
+
+# The target is shrunk to 16 MiB free, and a new file of 128 MiB on the host is more than that. The
+# image's root filesystem has far more free, all of it holes in the sparse image, so the copy
+# would take new room on the target. -g 1 has the run measure the copy, as any -g above 0 does.
+@test "Night 8 (day 11, a full backup disk): the run stops before the copy and leaves the image and its marker as they were" {
+    local log="$BATS_FILE_TMPDIR/night8.log" used before after
+    head -c 128M /dev/urandom > "$SRC/big"
+    printf '8\n' > "$SRC/night"
+    used="$(df --output=used -k "$TARGET" | tail -n 1)"
+    mount -o remount,size=$(( used + 16384 ))k "$TARGET"
+    before="$(sha256sum < "$IMAGE")"
+    run_night 8 11 -g 1 -k 1
+    mount -o remount,size=8g "$TARGET"
+    after="$(sha256sum < "$IMAGE")"
+    if [[ "$status" != 1 ]]; then
+        printf 'night 8: exit %s\n%s\n' "$status" "$output" >&2
+        cat "$log" >&2
+        return 1
+    fi
+    grep -qE "^\[ERROR\] +\[[^]]+\] $TARGET/img has only [0-9]+ MB free, less than the [0-9]+ MB the copy into $IMAGE may newly take there; stopping before the copy$" "$log"
+    run grep -E 'Starting backup|Run summary|Backup finished successfully' "$log"
+    [ "$status" -eq 1 ]
+    [ "$before" = "$after" ]
+    [ ! -e "$IMAGE.inprogress" ]
+    assert_nothing_left
+}
+
+@test "Night 9 (day 12): with room again, the next run is an ordinary one, with no recovery" {
+    rm -f "$SRC/big"
+    printf '9\n' > "$SRC/night"
+    run_night 9 12 -g 0 -k 1
+    assert_good_night 9
+    run grep -e '--checksum' "$BATS_FILE_TMPDIR/night9.calls"
+    [ "$status" -eq 1 ]
+    assert_nothing_left
+    assert_image_sound "$IMAGE"
+    assert_night_in "$IMAGE" 9
 }

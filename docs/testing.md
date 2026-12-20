@@ -38,6 +38,7 @@ More on some of them:
 - `tests/grow.bats` covers:
   - the size check and the grow, and the finish of a cut-off grow;
   - the cap at the host's disk;
+  - the check that the backup disk holds the copy;
   - the run marker and the trim;
   - the sizing of a new image with `-i`.
 - `tests/gates.bats`: its symlink cases use `MSYS=winsymlinks:sys`, so Git Bash makes a link that
@@ -131,7 +132,7 @@ own architecture, and `ci/system` stops before any run if the image would run th
 | `files.bats` | without privileges or loop devices | the real GPT tools on image files: the stubs' fixtures against what the tools print, the table reads, and the grow's table steps |
 | `integration.bats` | privileged | the real loop, mount, freeze and check tools under the script's verification and `--freeze-copy` pass, as listed below |
 | `wholerun.bats` | privileged, its own | one whole backup with `--freeze-copy`, from the tool check to the success line, as listed below |
-| `nights.bats` | privileged, its own | seven nights on one image, with the date stepped through `IB_TODAY`, as listed below |
+| `nights.bats` | privileged, its own | nine nights on one image, with the date stepped through `IB_TODAY`, as listed below |
 
 `integration.bats`:
 
@@ -143,7 +144,7 @@ own architecture, and `ci/system` stops before any run if the image would run th
 `wholerun.bats` replaces only the host check. It backs up a test image on a tmpfs target, with an
 app's loop-mounted file image under a writer.
 
-The seven nights of `nights.bats`:
+The nine nights of `nights.bats`:
 
 1. the first weekly copy;
 2. an incremental copy;
@@ -152,9 +153,13 @@ The seven nights of `nights.bats`:
 5. a backup into the recycled older image;
 6. a run killed with SIGKILL during its root copy;
 7. the night that releases what it left, checks the filesystem, compares file contents and
-   succeeds.
+   succeeds;
+8. a night on a backup disk with less free than the copy may take, which stops before the copy
+   and leaves the image unchanged and without its marker;
+9. the next night, with room again, an ordinary backup with no recovery.
 
-Every night but the killed one must end with the success line and a clean `e2fsck -fn`.
+Every night but the killed one and the one on the full disk must end with the success line and a
+clean `e2fsck -fn`.
 
 - Every run has no network and a read-only checkout. The privileged ones see the runner's device
   nodes, as any privileged container does.

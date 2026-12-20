@@ -38,6 +38,8 @@ rsync -aHAX --numeric-ids --one-file-system --dry-run --stats --exclude <TMP>/ru
 umount <TMP>/run/mnt
 mountpoint -q <TMP>/run/mnt
 df --output=used -B1 -- <ABOVE-TMP>
+df --output=avail -B1 -- <TMP>
+du -B1 -- <TMP>/pi.img
 losetup -d /dev/loop0
 udevadm settle --timeout=10
 losetup -j <TMP>/pi.img

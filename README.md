@@ -32,7 +32,7 @@ flowchart TD
   A --> B[Check tools, host and target]
   B -->|a check fails| X[Exit 75, or 64 for -i on an existing path; nothing written]
   B --> C[Release what a killed run left]
-  C --> D[Measure the copy; grow the image if needed]
+  C --> D[Measure the copy and the backup disk's room; grow the image if needed]
   D --> E[Copy / and the boot partition; trim]
   E --> F[Verify the image read-only]
   C & D & E -->|a step cannot go on| Z[ERROR, exit 1 or 75, no run summary]
@@ -50,7 +50,8 @@ flowchart TD
 2. It checks its tools, the host and the target, and exits 75 before writing anything when one
    fails.
 3. It releases mounts and loop devices that a killed run left.
-4. It measures what the copy will write, and grows the image when the reserve is too small.
+4. It measures what the copy will write. It stops when the backup disk cannot hold that, and grows
+   the image when the reserve is too small.
 5. It copies `/` and the boot partition into the image, and gives the blocks of deleted files back
    to the backup disk.
 6. It checks the image read-only.
@@ -271,6 +272,7 @@ Until you expand it, users other than root may find little or no space available
 | Exit 75, `ERROR` about `/run/image-backup` | the run directory is a symlink, or cannot be made a root-owned `0700` directory |
 | `Backup completed with N error(s); withholding the success line` | a step or a check failed: read the `ERROR` lines above it ([What a failed check does](docs/checks.md#what-a-failed-check-does)) |
 | `ERROR` that a grow is refused | the host's disk or the backup disk lacks room ([A grow that is refused](docs/image.md#a-grow-that-is-refused)) |
+| Exit 1, `ERROR` that the backup disk has less free than the copy may newly take | nothing was copied and the image is as it was: free room on the backup disk, or exclude more with `-o`, then run again ([Room on the backup disk](docs/image.md#room-on-the-backup-disk)) |
 | `ERROR` that a weekly copy is dated after today | the clock was wrong: correct it, then rename or remove that copy ([When a copy is due](docs/image.md#when-a-copy-is-due)) |
 | `WARN` that the trim is not supported | the backup disk's filesystem cannot punch holes; nothing else is wrong ([Sparse file and trim](docs/image.md#sparse-file-and-trim)) |
 | `WARN` that the last run stopped midway | the run checks the filesystem and compares every file this time ([A run that stops midway](docs/image.md#a-run-that-stops-midway)) |
