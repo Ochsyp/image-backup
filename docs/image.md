@@ -95,13 +95,18 @@ newly take there. The image is sparse: a write takes new room only where the fil
 block the file already has is rewritten in place. So the copy may newly take what it will write,
 but no more than the image file's holes and what a grow about to run adds.
 
+That figure is an upper bound, so the check can stop a copy that would have fitted
+([What the run measures](#what-the-run-measures)). A changed file counts whole though only its
+changed blocks are written, and new files can land on blocks the image already has.
+
 When the backup disk has less free than that, the run:
 
 - logs `ERROR` `DIR has only N MB free, less than the M MB the copy into IMAGE may newly take there;
   stopping before the copy`;
-- exits 1 before it writes anything to the image, which stays as it was;
-- removes the image's `.inprogress` marker if this run made it, so the next run is an ordinary
-  one. A marker that an earlier, cut-off run left stays.
+- exits 1 before the copy and before a new grow, so the image stays as it was, unless this run
+  first finished a grow that a cut-off run left;
+- removes the image's `.inprogress` marker if this run made it and wrote nothing to the image, so
+  the next run is an ordinary one. Any other marker stays.
 
 Free room on the backup disk, or exclude more with `-o`, then run again.
 

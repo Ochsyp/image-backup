@@ -272,7 +272,7 @@ Until you expand it, users other than root may find little or no space available
 | Exit 75, `ERROR` about `/run/image-backup` | the run directory is a symlink, or cannot be made a root-owned `0700` directory |
 | `Backup completed with N error(s); withholding the success line` | a step or a check failed: read the `ERROR` lines above it ([What a failed check does](docs/checks.md#what-a-failed-check-does)) |
 | `ERROR` that a grow is refused | the host's disk or the backup disk lacks room ([A grow that is refused](docs/image.md#a-grow-that-is-refused)) |
-| Exit 1, `ERROR` that the backup disk has less free than the copy may newly take | nothing was copied and the image is as it was: free room on the backup disk, or exclude more with `-o`, then run again ([Room on the backup disk](docs/image.md#room-on-the-backup-disk)) |
+| Exit 1, `ERROR` that the backup disk has less free than the copy may newly take | the run stopped before the copy and before any grow: free room on the backup disk, or exclude more with `-o`, then run again ([Room on the backup disk](docs/image.md#room-on-the-backup-disk)) |
 | `ERROR` that a weekly copy is dated after today | the clock was wrong: correct it, then rename or remove that copy ([When a copy is due](docs/image.md#when-a-copy-is-due)) |
 | `WARN` that the trim is not supported | the backup disk's filesystem cannot punch holes; nothing else is wrong ([Sparse file and trim](docs/image.md#sparse-file-and-trim)) |
 | `WARN` that the last run stopped midway | the run checks the filesystem and compares every file this time ([A run that stops midway](docs/image.md#a-run-that-stops-midway)) |

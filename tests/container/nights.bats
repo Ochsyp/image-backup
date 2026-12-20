@@ -7,10 +7,11 @@
 # real main, run as root's crontab line would run it, with the date stepped through IB_TODAY and
 # -k 1, so that the weekly copy is made in full once and then recycled. The nights depend on each
 # other and run in file order: a first backup, an incremental one, a real grow, the recycling
-# night and the night after it, a run killed with SIGKILL during its root copy, the night
-# that recovers from it, a night on a backup disk too full for the copy, and the night after it. Only the host check is replaced, with a sparse loop device as the
-# host's disk, and rsync is wrapped so that a test can read its arguments and slow the root
-# copy of the killed night. The real host check, real disks and cron's PATH are left to a run on a real Pi.
+# night and the night after it, a run killed with SIGKILL during its root copy, the night that
+# recovers from it, a night on a backup disk too full for the copy, and the night after it. Only
+# the host check is replaced, with a sparse loop device as the host's disk, and rsync is wrapped
+# so that a test can read its arguments and slow the root copy of the killed night. The real
+# host check, real disks and cron's PATH are left to a run on a real Pi.
 # -------------------------------------------------------
 
 load container
