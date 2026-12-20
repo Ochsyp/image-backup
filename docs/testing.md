@@ -60,8 +60,8 @@ command traces and log messages in `tests/golden/`. Review that diff before comm
 
 ### ShellCheck
 
-ShellCheck findings must not grow beyond `tests/shellcheck-baseline.txt`, and the scripts under
-`ci/` must have none. The checks are skipped when `shellcheck` is not on PATH.
+`image-backup`, the scripts under `ci/` and the container helpers must have no ShellCheck
+findings. The checks are skipped when `shellcheck` is not on PATH.
 
 ### Release metadata
 
@@ -116,7 +116,7 @@ stages:
 
 | Stage | Runs |
 |---|---|
-| test, `ci/test` | this suite, with the pinned bats and the ShellCheck version the baseline was made with |
+| test, `ci/test` | this suite, with the pinned bats and ShellCheck |
 | system, `ci/system` | the suites in `tests/container`, on the real disk tools of a Debian bookworm image, once on amd64 and once on arm64 |
 
 The system stage builds the image from `ci/bookworm`, pinned by digest; Dependabot refreshes it

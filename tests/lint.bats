@@ -2,15 +2,11 @@
 # -------------------------------------------------------
 # image-backup lint checks
 #
-# Syntax-checks image-backup and holds its ShellCheck findings to the per-code counts in
-# tests/shellcheck-baseline.txt, so existing findings may only shrink. Holds every script under
-# ci/ and the container test helpers to bash -n, ShellCheck with no findings and the git modes CI
-# needs.
+# Holds image-backup, every script under ci/ and the container test helpers to bash -n and
+# ShellCheck with no findings, and the ci/ scripts and container files to the git modes CI needs.
 # -------------------------------------------------------
 
 load helpers
-
-BASELINE="$TESTS_DIR/shellcheck-baseline.txt"
 
 # The mode check reads this repository's index, never one that a GIT_DIR in the environment
 # names.
@@ -48,36 +44,11 @@ assert_git_mode() {
     [ -z "$output" ]
 }
 
-@test "The ShellCheck baseline holds only gcc-format findings for image-backup" {
-    local line n=0
-    local re='^image-backup:[0-9]+:[0-9]+: (error|warning|note): .+ \[SC[0-9]{4}\]$'
-    while IFS= read -r line; do
-        if [[ ! "$line" =~ $re ]]; then
-            printf 'not a gcc-format finding: %s\n' "$line" >&2
-            return 1
-        fi
-        n=$((n + 1))
-    done < "$BASELINE"
-    (( n > 0 ))
-}
-
-@test "ShellCheck reports no code in image-backup more often than the baseline allows" {
-    local code n over=0
-    local -A allowed=() found=()
+@test "ShellCheck reports nothing in image-backup" {
     command -v shellcheck > /dev/null || skip "shellcheck is not on PATH"
     run_shellcheck -x -f gcc image-backup
-    # 0 means clean and 1 means findings; anything higher is a usage or I/O error.
-    [ "$status" -le 1 ]
-    while read -r code n; do allowed[$code]=$n; done < <(shellcheck_code_counts < "$BASELINE")
-    while read -r code n; do found[$code]=$n; done < <(shellcheck_code_counts <<< "$output")
-    for code in "${!found[@]}"; do
-        if (( ${found[$code]} > ${allowed[$code]:-0} )); then
-            printf '%s: %d findings, the baseline allows %d\n' \
-                "$code" "${found[$code]}" "${allowed[$code]:-0}" >&2
-            over=1
-        fi
-    done
-    (( over == 0 ))
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
 }
 
 @test "Every script under ci/ and the container helpers pass a bash -n syntax check" {

@@ -1,8 +1,8 @@
 #!/bin/bash
 # ci/test of image-backup (the repository standard's ci/ interface): the bats suites in tests/,
 # with the pinned bats and ShellCheck that install-tools installs, then no-skips, so CI fails on
-# any failed or skipped test. ShellCheck is needed because tests/lint.bats holds the script to
-# its baseline of findings and skips without it.
+# any failed or skipped test. ShellCheck is needed because tests/lint.bats holds the scripts to
+# no findings and skips without it.
 set -euo pipefail
 PATH=$(.github/standard/bin/install-tools bats shellcheck):$PATH
 tap=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tests.tap

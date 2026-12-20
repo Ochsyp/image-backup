@@ -1,2 +1,0 @@
-image-backup:310:5: warning: attempt appears unused. Verify use (or export if used externally). [SC2034]
-image-backup:711:10: warning: Quote this to prevent word splitting. [SC2046]

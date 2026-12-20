@@ -9,6 +9,11 @@ Versions before 3.2.0 were not released publicly: [docs/history.md](docs/history
 
 ## [Unreleased]
 
+### Changed
+
+- `tests/lint.bats` holds `image-backup` to no ShellCheck findings, as it already held `ci/`. The
+  stale baseline `tests/shellcheck-baseline.txt` is removed.
+
 ### Fixed
 
 - A backup disk too full for the copy stops the run with exit 1 before the copy and before any

@@ -134,8 +134,8 @@ Run these from the repository root, in Git Bash on Windows or on Linux, before e
 | `sh .githooks/privacy-scan --tracked` | it reports nothing |
 | `.github/standard/bin/doc-check` | it reports nothing |
 
-- **ShellCheck** must be on PATH, or `tests/lint.bats` skips its checks. Findings may not grow
-  beyond `tests/shellcheck-baseline.txt`, and the scripts under `ci/` may have none.
+- **ShellCheck** must be on PATH, or `tests/lint.bats` skips its checks. The script and the
+  scripts under `ci/` may have no findings.
 - **Golden files.** Regenerate one only with `UPDATE_GOLDEN=1`, and review its diff.
 - [docs/testing.md](docs/testing.md) describes the suites.
 
