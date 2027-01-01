@@ -2,7 +2,7 @@
 # release that Raspberry Pi OS 12 is based on, upgraded to the current security updates at build
 # time. The runs of integration.bats, wholerun.bats and nights.bats are privileged so that they
 # can attach loop devices. The base image is pinned by digest; Dependabot proposes updates.
-FROM debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+FROM debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
 
 # procps gives bats the ps its per-test timeout needs.
 RUN apt-get -o Acquire::Retries=3 update \
